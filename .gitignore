@@ -1,0 +1,6 @@
+/calidad-aire
+/dist/
+*.exe
+*.out
+*.test
+coverage.txt
