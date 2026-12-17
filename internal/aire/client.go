@@ -3,7 +3,6 @@ package aire
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,15 +22,19 @@ const (
 	// DefaultBaseURL is the official MITECO GeoServer WFS 2.0.0 OWS endpoint.
 	DefaultBaseURL = "https://gis.miteco.gob.es/geoserver/evaluacionambiental/ows"
 
-	defaultHTTPTimeout      = 25 * time.Second
-	defaultRetryDelay       = 400 * time.Millisecond
-	maxRetryAfterSecs       = 5
-	maxRetryAfterDelay      = time.Duration(maxRetryAfterSecs) * time.Second
-	maxRedirects            = 4
-	defaultMaxResponseBytes = 16 << 20 // 16 MiB decompressed response cap
-	maxExceptionBodyBytes   = 64 << 10 // 64 KiB cap when parsing XML ExceptionReport
-	catalogCacheTTL         = 30 * time.Minute
-	userAgent               = "calidad-aire-cli/0.1 (+https://github.com/AbrahamCete/calidad-aire-cli)"
+	defaultHTTPTimeout       = 25 * time.Second
+	defaultRetryDelay        = 400 * time.Millisecond
+	maxRetryAfterSecs        = 5
+	maxRetryAfterDelay       = time.Duration(maxRetryAfterSecs) * time.Second
+	maxRedirects             = 4
+	defaultMaxResponseBytes  = 16 << 20 // 16 MiB decompressed response cap
+	maxExceptionBodyBytes    = 64 << 10 // 64 KiB cap when parsing XML ExceptionReport
+	maxExceptionMessages     = 3
+	maxExceptionMessageRunes = 160
+	maxExceptionTotalRunes   = 320
+	maxCatalogPages          = 20
+	catalogCacheTTL          = 30 * time.Minute
+	userAgent                = "calidad-aire-cli/0.1 (+https://github.com/AbrahamCete/calidad-aire-cli)"
 )
 
 type nonRetryableError struct {
@@ -46,7 +50,13 @@ type ClientOption func(*Client)
 // WithBaseURL overrides the upstream WFS URL (must be validated via ValidateLoopbackBaseURL when from env).
 func WithBaseURL(raw string) ClientOption {
 	return func(c *Client) {
-		c.baseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u, err := url.Parse(trimmed); err == nil && isLoopbackHost(u.Hostname()) {
+			c.baseURL = canonicalizeURLOrigin(u)
+			c.loopbackOverride = true
+		} else {
+			c.baseURL = trimmed
+		}
 	}
 }
 
@@ -104,9 +114,31 @@ func equalFoldASCII(a, b string) bool {
 	return true
 }
 
+func canonicalizeURLOrigin(u *url.URL) string {
+	cloned := *u
+	cloned.Scheme = strings.ToLower(cloned.Scheme)
+	host := strings.ToLower(cloned.Hostname())
+	port := cloned.Port()
+	if strings.Contains(host, ":") {
+		if port != "" {
+			cloned.Host = "[" + host + "]:" + port
+		} else {
+			cloned.Host = "[" + host + "]"
+		}
+	} else {
+		if port != "" {
+			cloned.Host = host + ":" + port
+		} else {
+			cloned.Host = host
+		}
+	}
+	return strings.TrimRight(cloned.String(), "/")
+}
+
 // ValidateLoopbackBaseURL strictly validates a CALIDAD_AIRE_BASE_URL override for local testing only.
 // Rejects non-loopback hosts, Unicode lookalikes (e.g. localhoſt), unbracketed IPv6 authorities,
 // userinfo, queries, ForceQuery, fragments, zone IDs, and empty ports.
+// Returns the canonicalized lowercase scheme/host URL.
 func ValidateLoopbackBaseURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -119,7 +151,7 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if err != nil {
 		return "", &ValidationError{Message: "CALIDAD_AIRE_BASE_URL is not a valid URL"}
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if !equalFoldASCII(u.Scheme, "http") && !equalFoldASCII(u.Scheme, "https") {
 		return "", &ValidationError{Message: "CALIDAD_AIRE_BASE_URL must use http or https"}
 	}
 	if u.User != nil {
@@ -149,9 +181,9 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 		}
 	}
 	if !isLoopbackHost(host) {
-		return "", &ValidationError{Message: "CALIDAD_AIRE_BASE_URL is restricted to loopback hosts (localhost, 127.0.0.1, ::1)"}
+		return "", &ValidationError{Message: "CALIDAD_AIRE_BASE_URL is restricted to loopback hosts (localhost or loopback IP)"}
 	}
-	return strings.TrimRight(u.String(), "/"), nil
+	return canonicalizeURLOrigin(u), nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -165,9 +197,52 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// makeLoopbackDialContext resolves host and dials ONLY loopback IPs (H01).
+func makeLoopbackDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback override target address is invalid"}}
+		}
+		if !isLoopbackHost(host) {
+			return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback override refused non-loopback dial host"}}
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if !ip.IsLoopback() {
+				return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback override refused non-loopback IP"}}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, &UpstreamError{Message: "failed to resolve loopback override host"}
+		}
+		var lastErr error
+		for _, ipAddr := range ips {
+			if !ipAddr.IP.IsLoopback() {
+				return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback override resolved to non-loopback IP (blocked)"}}
+			}
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, &UpstreamError{Message: "failed to connect to loopback override host"}
+	}
+}
+
 // Client is a hardened read-only HTTP client for MITECO GeoServer WFS 2.0.0.
 type Client struct {
 	baseURL          string
+	loopbackOverride bool
 	httpClient       *http.Client
 	retryDelay       time.Duration
 	nowFunc          func() time.Time
@@ -175,6 +250,7 @@ type Client struct {
 
 	cacheMu           sync.Mutex
 	cachedStations    []Station
+	cacheFetchedAt    time.Time
 	cacheExpiry       time.Time
 	cacheGen          uint64
 	cacheCommittedGen uint64
@@ -195,13 +271,19 @@ func NewClient(opts ...ClientOption) *Client {
 	}
 	if c.httpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if c.loopbackOverride {
+			// H01: Never route validated loopback overrides (direct or redirected) through HTTP(S)_PROXY
+			// and require every dial destination to resolve to a loopback IP.
+			tr.Proxy = nil
+			tr.DialContext = makeLoopbackDialContext()
+		}
 		c.httpClient = &http.Client{
 			Transport:     tr,
-			CheckRedirect: makeRedirectChecker(c.baseURL),
+			CheckRedirect: makeRedirectChecker(c.baseURL, c.loopbackOverride),
 		}
 	} else {
 		cloned := *c.httpClient
-		cloned.CheckRedirect = makeRedirectChecker(c.baseURL)
+		cloned.CheckRedirect = makeRedirectChecker(c.baseURL, c.loopbackOverride)
 		c.httpClient = &cloned
 	}
 	return c
@@ -218,7 +300,7 @@ func canonicalPort(u *url.URL) string {
 }
 
 // makeRedirectChecker enforces strict 3-tuple RFC 6454 origin parity (scheme, host, port).
-func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Request) error {
+func makeRedirectChecker(baseRaw string, loopbackOnly bool) func(req *http.Request, via []*http.Request) error {
 	baseU, _ := url.Parse(baseRaw)
 	return func(req *http.Request, via []*http.Request) error {
 		if len(via) > maxRedirects {
@@ -239,6 +321,26 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 		}
 		if req.URL.User != nil {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect contained credentials (blocked)"}}
+		}
+		if loopbackOnly {
+			// Canonicalize redirect host to lowercase so no hop carries mixed-case LOCALHOST.
+			req.URL.Scheme = strings.ToLower(req.URL.Scheme)
+			host := strings.ToLower(req.URL.Hostname())
+			if !isLoopbackHost(host) {
+				return &nonRetryableError{err: &UpstreamError{Message: "loopback override blocked non-loopback redirect"}}
+			}
+			port := req.URL.Port()
+			if strings.Contains(host, ":") {
+				if port != "" {
+					req.URL.Host = "[" + host + "]:" + port
+				} else {
+					req.URL.Host = "[" + host + "]"
+				}
+			} else if port != "" {
+				req.URL.Host = host + ":" + port
+			} else {
+				req.URL.Host = host
+			}
 		}
 		return nil
 	}
@@ -268,7 +370,7 @@ func (c *Client) Stations(ctx context.Context, opts StationFilterOptions) (*Stat
 	if err := ValidateStationFilterOptions(opts); err != nil {
 		return nil, err
 	}
-	all, err := c.allStations(ctx)
+	all, fetchedAt, err := c.allStations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +383,7 @@ func (c *Client) Stations(ctx context.Context, opts StationFilterOptions) (*Stat
 		filtered = []Station{}
 	}
 	return &StationListResult{
-		RetrievedAt:  c.nowFunc().UTC().Format(time.RFC3339),
+		RetrievedAt:  fetchedAt.UTC().Format(time.RFC3339),
 		TotalMatched: totalMatched,
 		Count:        len(filtered),
 		Stations:     filtered,
@@ -290,12 +392,12 @@ func (c *Client) Stations(ctx context.Context, opts StationFilterOptions) (*Stat
 	}, nil
 }
 
-// ResolveStation resolves one station from the MITECO network by European code, national code, or name.
+// ResolveStation resolves one station from the MITECO network by European code, national code, name, or unique municipality.
 func (c *Client) ResolveStation(ctx context.Context, query string) (Station, error) {
 	if err := ValidateStationQuery(query); err != nil {
 		return Station{}, err
 	}
-	all, err := c.allStations(ctx)
+	all, _, err := c.allStations(ctx)
 	if err != nil {
 		return Station{}, err
 	}
@@ -305,7 +407,14 @@ func (c *Client) ResolveStation(ctx context.Context, query string) (Station, err
 // StationDetail resolves one station and concurrently fetches its latest available hourly reading
 // across all 5 MITECO WFS hourly pollutant layers (NO2, O3, PM10, PM25, SO2).
 func (c *Client) StationDetail(ctx context.Context, query string) (*StationDetailResult, error) {
-	st, err := c.ResolveStation(ctx, query)
+	if err := ValidateStationQuery(query); err != nil {
+		return nil, err
+	}
+	all, catalogFetchedAt, err := c.allStations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	st, err := ResolveStation(all, query)
 	if err != nil {
 		return nil, err
 	}
@@ -326,30 +435,65 @@ func (c *Client) StationDetail(ctx context.Context, query string) (*StationDetai
 
 	pollutants := SupportedPollutants()
 	type layerResult struct {
-		reading *Reading
-		err     error
+		reading  *Reading
+		warnings []string
+		err      error
 	}
 	results := make([]layerResult, len(pollutants))
+
+	// M09: Cancel sibling requests immediately on a definite 403/429 block so throttling
+	// is surfaced with priority and sibling retries stop cleanly.
+	fanCtx, cancelFan := context.WithCancelCause(ctx)
+	defer cancelFan(nil)
+
 	var wg sync.WaitGroup
 	wg.Add(len(pollutants))
 	for i, poll := range pollutants {
 		go func(idx int, p PollutantInfo) {
 			defer wg.Done()
-			rs, _, fetchErr := c.fetchReadingsLayer(ctx, p, cql, 1, stationByEU, stationByNat)
+			stCopy := st
+			expect := readingExpectation{
+				Pollutant:     p,
+				FilterActive:  true,
+				SingleStation: &stCopy,
+			}
+			rs, _, warns, fetchErr := c.fetchReadingsLayer(fanCtx, expect, cql, 1, stationByEU, stationByNat)
 			if fetchErr != nil {
+				var upErr *UpstreamError
+				if errors.As(fetchErr, &upErr) && upErr.Blocked {
+					cancelFan(fetchErr)
+				}
 				results[idx] = layerResult{err: fetchErr}
 				return
 			}
 			if len(rs) > 0 {
 				r := rs[0]
-				results[idx] = layerResult{reading: &r}
+				results[idx] = layerResult{reading: &r, warnings: warns}
 			}
 		}(i, poll)
 	}
 	wg.Wait()
 
+	// M09: Prioritize any blocked/rate-limited error over sibling transport or cancellation errors.
+	for _, res := range results {
+		if res.err != nil {
+			var upErr *UpstreamError
+			if errors.As(res.err, &upErr) && upErr.Blocked {
+				return nil, res.err
+			}
+		}
+	}
+	if cause := context.Cause(fanCtx); cause != nil {
+		var upErr *UpstreamError
+		if errors.As(cause, &upErr) && upErr.Blocked {
+			return nil, cause
+		}
+	}
+
 	latest := make([]Reading, 0, len(pollutants))
 	available := make([]string, 0, len(pollutants))
+	var warnings []string
+	seenWarn := map[string]struct{}{}
 	for _, res := range results {
 		if res.err != nil {
 			return nil, res.err
@@ -358,14 +502,22 @@ func (c *Client) StationDetail(ctx context.Context, query string) (*StationDetai
 			latest = append(latest, *res.reading)
 			available = append(available, res.reading.Pollutant)
 		}
+		for _, w := range res.warnings {
+			if _, ok := seenWarn[w]; !ok {
+				seenWarn[w] = struct{}{}
+				warnings = append(warnings, w)
+			}
+		}
 	}
 
 	return &StationDetailResult{
 		Station:             st,
 		RetrievedAt:         c.nowFunc().UTC().Format(time.RFC3339),
+		CatalogRetrievedAt:  catalogFetchedAt.UTC().Format(time.RFC3339),
 		PollutantsAvailable: available,
 		LatestReadings:      latest,
-		MetadataNote:        readingsMetadata,
+		Warnings:            warnings,
+		MetadataNote:        stationDetailMetadata,
 		Source:              sourceMITECO,
 	}, nil
 }
@@ -381,8 +533,7 @@ func (c *Client) Readings(ctx context.Context, opts ReadingsOptions) (*ReadingsR
 		limit = 20
 	}
 
-	// Fetch station catalog to resolve filters and enrich readings with municipality/province/CCAA/timezone.
-	allStations, err := c.allStations(ctx)
+	allStations, catalogFetchedAt, err := c.allStations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -398,66 +549,275 @@ func (c *Client) Readings(ctx context.Context, opts ReadingsOptions) (*ReadingsR
 	}
 
 	var (
-		cqlFilter    string
 		resolvedSt   *Station
 		resolvedMuni string
 		warnings     []string
 	)
+
+	// Case 1: Filtered by --station
 	if strings.TrimSpace(opts.Station) != "" {
-		st, err := ResolveStation(allStations, opts.Station)
-		if err != nil {
-			return nil, err
+		st, resolveErr := ResolveStation(allStations, opts.Station)
+		if resolveErr == nil {
+			resolvedSt = &st
+			cqlFilter, cqlErr := buildSingleStationCQL(st)
+			if cqlErr != nil {
+				return nil, cqlErr
+			}
+			expect := readingExpectation{
+				Pollutant:     poll,
+				FilterActive:  true,
+				SingleStation: resolvedSt,
+			}
+			readings, totalAvail, layerWarns, err := c.fetchReadingsLayer(ctx, expect, cqlFilter, limit, stationByEU, stationByNat)
+			if err != nil {
+				return nil, err
+			}
+			warnings = append(warnings, layerWarns...)
+			return &ReadingsResult{
+				Pollutant:          poll,
+				Station:            resolvedSt,
+				RetrievedAt:        c.nowFunc().UTC().Format(time.RFC3339),
+				CatalogRetrievedAt: catalogFetchedAt.UTC().Format(time.RFC3339),
+				TotalAvailable:     totalAvail,
+				Count:              len(readings),
+				Readings:           readings,
+				Warnings:           warnings,
+				MetadataNote:       readingsMetadata,
+				Source:             sourceMITECO,
+			}, nil
 		}
-		resolvedSt = &st
-		cqlFilter, err = buildSingleStationCQL(st)
-		if err != nil {
-			return nil, err
+
+		// M04: On catalog NotFound for a strictly formatted exact EU or 8-digit national code,
+		// fall back to a bounded direct CQL-safe WFS query on the reading layer.
+		var nfErr *NotFoundError
+		if errors.As(resolveErr, &nfErr) {
+			if directEU, directNat, ok := parseDirectExactStationCode(opts.Station); ok {
+				var (
+					cqlFilter string
+					cqlErr    error
+					expect    = readingExpectation{Pollutant: poll, FilterActive: true}
+					codeLabel string
+				)
+				if directEU != "" {
+					codeLabel = directEU
+					cqlFilter, cqlErr = BuildStationCodeCQLFilter([]string{directEU})
+					expect.AllowedEUCodes = map[string]struct{}{directEU: {}}
+				} else {
+					codeLabel = directNat
+					cqlFilter, cqlErr = BuildNationalCodeCQLFilter([]string{directNat})
+					expect.AllowedNatCodes = map[string]struct{}{directNat: {}}
+				}
+				if cqlErr != nil {
+					return nil, cqlErr
+				}
+				readings, totalAvail, layerWarns, err := c.fetchReadingsLayer(ctx, expect, cqlFilter, limit, stationByEU, stationByNat)
+				if err != nil {
+					return nil, err
+				}
+				if len(readings) == 0 {
+					return nil, &NotFoundError{Message: fmt.Sprintf("station %q was not found in MITECO station catalog and has no %s hourly readings", codeLabel, poll.Code)}
+				}
+				warnings = append(warnings, fmt.Sprintf("station code %s is absent from ca_red_estaciones catalog; returned direct %s hourly WFS readings without catalog metadata", codeLabel, poll.Code))
+				warnings = append(warnings, layerWarns...)
+				return &ReadingsResult{
+					Pollutant:          poll,
+					RetrievedAt:        c.nowFunc().UTC().Format(time.RFC3339),
+					CatalogRetrievedAt: catalogFetchedAt.UTC().Format(time.RFC3339),
+					TotalAvailable:     totalAvail,
+					Count:              len(readings),
+					Readings:           readings,
+					Warnings:           warnings,
+					MetadataNote:       readingsMetadata,
+					Source:             sourceMITECO,
+				}, nil
+			}
 		}
-	} else if strings.TrimSpace(opts.Municipality) != "" {
+		return nil, resolveErr
+	}
+
+	// Case 2: Filtered by --municipio (M06: complete bounded batching for EU + national-only stations)
+	if strings.TrimSpace(opts.Municipality) != "" {
 		matched := FilterStations(allStations, StationFilterOptions{Municipality: opts.Municipality})
 		if len(matched) == 0 {
 			return nil, &NotFoundError{Message: fmt.Sprintf("no MITECO stations found for municipality %q", strings.TrimSpace(opts.Municipality))}
 		}
+		if len(matched) > maxMunicipalityBatchStations {
+			return nil, &ValidationError{Message: fmt.Sprintf("municipality filter %q matched %d stations (maximum %d for readings); refine --municipio to a more specific municipality name", strings.TrimSpace(opts.Municipality), len(matched), maxMunicipalityBatchStations)}
+		}
 		resolvedMuni = strings.TrimSpace(opts.Municipality)
-		codes := make([]string, 0, len(matched))
-		for _, st := range matched {
-			if st.EuropeanCode != "" {
-				codes = append(codes, st.EuropeanCode)
-			}
-		}
-		if len(codes) == 0 {
-			return nil, &NotFoundError{Message: fmt.Sprintf("matched stations for municipality %q have no European station codes", resolvedMuni)}
-		}
-		if len(codes) > maxCQLInCodes {
-			warnings = append(warnings, fmt.Sprintf("municipality filter matched %d stations; querying the first %d station codes in WFS CQL_FILTER", len(codes), maxCQLInCodes))
-			codes = codes[:maxCQLInCodes]
-		}
-		cqlFilter, err = BuildStationCodeCQLFilter(codes)
+		readings, totalAvail, batchWarns, err := c.fetchBatchedMunicipalityReadings(ctx, poll, matched, limit, stationByEU, stationByNat)
 		if err != nil {
 			return nil, err
 		}
+		warnings = append(warnings, batchWarns...)
+		return &ReadingsResult{
+			Pollutant:          poll,
+			Municipality:       resolvedMuni,
+			RetrievedAt:        c.nowFunc().UTC().Format(time.RFC3339),
+			CatalogRetrievedAt: catalogFetchedAt.UTC().Format(time.RFC3339),
+			TotalAvailable:     totalAvail,
+			Count:              len(readings),
+			Readings:           readings,
+			Warnings:           warnings,
+			MetadataNote:       readingsMetadata,
+			Source:             sourceMITECO,
+		}, nil
 	}
 
-	readings, totalAvail, err := c.fetchReadingsLayer(ctx, poll, cqlFilter, limit, stationByEU, stationByNat)
+	// Case 3: Unfiltered network-wide latest readings
+	expect := readingExpectation{Pollutant: poll, FilterActive: false}
+	readings, totalAvail, layerWarns, err := c.fetchReadingsLayer(ctx, expect, "", limit, stationByEU, stationByNat)
 	if err != nil {
 		return nil, err
 	}
-	if readings == nil {
-		readings = []Reading{}
+	warnings = append(warnings, layerWarns...)
+	return &ReadingsResult{
+		Pollutant:          poll,
+		RetrievedAt:        c.nowFunc().UTC().Format(time.RFC3339),
+		CatalogRetrievedAt: catalogFetchedAt.UTC().Format(time.RFC3339),
+		TotalAvailable:     totalAvail,
+		Count:              len(readings),
+		Readings:           readings,
+		Warnings:           warnings,
+		MetadataNote:       readingsMetadata,
+		Source:             sourceMITECO,
+	}, nil
+}
+
+func (c *Client) fetchBatchedMunicipalityReadings(
+	ctx context.Context,
+	poll PollutantInfo,
+	matched []Station,
+	limit int,
+	stationByEU map[string]Station,
+	stationByNat map[string]Station,
+) ([]Reading, *int, []string, error) {
+	var euCodes []string
+	var natOnlyCodes []string
+	for _, st := range matched {
+		if st.EuropeanCode != "" {
+			euCodes = append(euCodes, st.EuropeanCode)
+		} else if st.NationalCode != "" {
+			natOnlyCodes = append(natOnlyCodes, st.NationalCode)
+		}
+	}
+	if len(euCodes) == 0 && len(natOnlyCodes) == 0 {
+		return nil, nil, nil, &UpstreamError{Message: "matched stations lack both European and national codes"}
 	}
 
-	return &ReadingsResult{
-		Pollutant:      poll,
-		Station:        resolvedSt,
-		Municipality:   resolvedMuni,
-		RetrievedAt:    c.nowFunc().UTC().Format(time.RFC3339),
-		TotalAvailable: totalAvail,
-		Count:          len(readings),
-		Readings:       readings,
-		Warnings:       warnings,
-		MetadataNote:   readingsMetadata,
-		Source:         sourceMITECO,
-	}, nil
+	type batchSpec struct {
+		cql    string
+		expect readingExpectation
+	}
+	var batches []batchSpec
+	for i := 0; i < len(euCodes); i += maxCQLInCodes {
+		end := i + maxCQLInCodes
+		if end > len(euCodes) {
+			end = len(euCodes)
+		}
+		chunk := euCodes[i:end]
+		cql, err := BuildStationCodeCQLFilter(chunk)
+		if err != nil {
+			return nil, nil, nil, &UpstreamError{Message: "catalog contained invalid station code for municipality filter"}
+		}
+		allowedEU := make(map[string]struct{}, len(chunk))
+		for _, code := range chunk {
+			allowedEU[code] = struct{}{}
+		}
+		batches = append(batches, batchSpec{
+			cql: cql,
+			expect: readingExpectation{
+				Pollutant:      poll,
+				FilterActive:   true,
+				AllowedEUCodes: allowedEU,
+			},
+		})
+	}
+	for i := 0; i < len(natOnlyCodes); i += maxCQLInCodes {
+		end := i + maxCQLInCodes
+		if end > len(natOnlyCodes) {
+			end = len(natOnlyCodes)
+		}
+		chunk := natOnlyCodes[i:end]
+		cql, err := BuildNationalCodeCQLFilter(chunk)
+		if err != nil {
+			return nil, nil, nil, &UpstreamError{Message: "catalog contained invalid national code for municipality filter"}
+		}
+		allowedNat := make(map[string]struct{}, len(chunk))
+		for _, code := range chunk {
+			allowedNat[code] = struct{}{}
+		}
+		batches = append(batches, batchSpec{
+			cql: cql,
+			expect: readingExpectation{
+				Pollutant:       poll,
+				FilterActive:    true,
+				AllowedNatCodes: allowedNat,
+			},
+		})
+	}
+
+	var (
+		merged      []Reading
+		allWarnings []string
+		seenWarn    = map[string]struct{}{}
+		seenRow     = map[string]struct{}{}
+		totalSum    int
+		totalKnown  = true
+	)
+	for _, b := range batches {
+		rs, tot, warns, err := c.fetchReadingsLayer(ctx, b.expect, b.cql, limit, stationByEU, stationByNat)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if tot == nil {
+			totalKnown = false
+		} else {
+			totalSum += *tot
+		}
+		for _, w := range warns {
+			if _, ok := seenWarn[w]; !ok {
+				seenWarn[w] = struct{}{}
+				allWarnings = append(allWarnings, w)
+			}
+		}
+		for _, r := range rs {
+			key := r.Pollutant + "|" + r.EuropeanCode + "|" + r.NationalCode + "|" + r.SamplingPoint + "|" + r.MeasuredAtUTC
+			if _, dup := seenRow[key]; dup {
+				continue
+			}
+			seenRow[key] = struct{}{}
+			merged = append(merged, r)
+		}
+	}
+
+	// Sort merged batches by timestamp descending with deterministic tie-breakers.
+	sort.SliceStable(merged, func(i, j int) bool {
+		ti, errI := time.Parse(time.RFC3339Nano, merged[i].MeasuredAtUTC)
+		tj, errJ := time.Parse(time.RFC3339Nano, merged[j].MeasuredAtUTC)
+		if errI == nil && errJ == nil && !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		if merged[i].EuropeanCode != merged[j].EuropeanCode {
+			return merged[i].EuropeanCode < merged[j].EuropeanCode
+		}
+		if merged[i].NationalCode != merged[j].NationalCode {
+			return merged[i].NationalCode < merged[j].NationalCode
+		}
+		return merged[i].SamplingPoint < merged[j].SamplingPoint
+	})
+	if len(merged) > limit {
+		merged = merged[:limit]
+	}
+	if merged == nil {
+		merged = []Reading{}
+	}
+	var totalPtr *int
+	if totalKnown {
+		v := totalSum
+		totalPtr = &v
+	}
+	return merged, totalPtr, allWarnings, nil
 }
 
 // NearestStations finds the closest MITECO monitoring stations to a WGS84 coordinate pair.
@@ -465,7 +825,7 @@ func (c *Client) NearestStations(ctx context.Context, opts NearestOptions) (*Nea
 	if err := ValidateNearestOptions(opts); err != nil {
 		return nil, err
 	}
-	all, err := c.allStations(ctx)
+	all, fetchedAt, err := c.allStations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -474,7 +834,7 @@ func (c *Client) NearestStations(ctx context.Context, opts NearestOptions) (*Nea
 		QueryLat:          opts.Lat,
 		QueryLon:          opts.Lon,
 		RadiusKM:          opts.RadiusKM,
-		RetrievedAt:       c.nowFunc().UTC().Format(time.RFC3339),
+		RetrievedAt:       fetchedAt.UTC().Format(time.RFC3339),
 		TotalWithinRadius: totalWithin,
 		Count:             len(nearest),
 		Stations:          nearest,
@@ -485,74 +845,115 @@ func (c *Client) NearestStations(ctx context.Context, opts NearestOptions) (*Nea
 
 func buildSingleStationCQL(st Station) (string, error) {
 	if st.EuropeanCode != "" {
-		return BuildStationCodeCQLFilter([]string{st.EuropeanCode})
+		cql, err := BuildStationCodeCQLFilter([]string{st.EuropeanCode})
+		if err != nil {
+			// M03: Catalog-originated code corruption is an UpstreamError, not caller usage error.
+			return "", &UpstreamError{Message: fmt.Sprintf("MITECO catalog contained invalid station code %q", st.EuropeanCode)}
+		}
+		return cql, nil
 	}
 	if st.NationalCode != "" {
-		return BuildNationalCodeCQLFilter([]string{st.NationalCode})
+		cql, err := BuildNationalCodeCQLFilter([]string{st.NationalCode})
+		if err != nil {
+			return "", &UpstreamError{Message: fmt.Sprintf("MITECO catalog contained invalid national code %q", st.NationalCode)}
+		}
+		return cql, nil
 	}
 	return "", &UpstreamError{Message: "resolved station is missing both european_code and national_code"}
 }
 
-func (c *Client) allStations(ctx context.Context) ([]Station, error) {
+func (c *Client) allStations(ctx context.Context) ([]Station, time.Time, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	now := c.nowFunc()
 	c.cacheMu.Lock()
 	if len(c.cachedStations) > 0 && now.Before(c.cacheExpiry) {
 		cp := make([]Station, len(c.cachedStations))
 		copy(cp, c.cachedStations)
+		fetched := c.cacheFetchedAt
 		c.cacheMu.Unlock()
-		return cp, nil
+		return cp, fetched, nil
 	}
 	c.cacheGen++
 	gen := c.cacheGen
 	c.cacheMu.Unlock()
 
-	q := url.Values{}
-	q.Set("service", "WFS")
-	q.Set("version", "2.0.0")
-	q.Set("request", "GetFeature")
-	q.Set("typeNames", LayerStations)
-	q.Set("outputFormat", "application/json")
-	q.Set("srsName", "EPSG:4326")
+	// M02: Paginate if WFS declares numberMatched > returned page length; never cache a partial catalog.
+	var collected []rawFeature
+	var declaredTotal *int
+	startIndex := 0
+	for page := 0; page < maxCatalogPages; page++ {
+		q := url.Values{}
+		q.Set("service", "WFS")
+		q.Set("version", "2.0.0")
+		q.Set("request", "GetFeature")
+		q.Set("typeNames", LayerStations)
+		q.Set("outputFormat", "application/json")
+		q.Set("srsName", "EPSG:4326")
+		if startIndex > 0 {
+			q.Set("startIndex", strconv.Itoa(startIndex))
+		}
 
-	body, err := c.getWFSJSONObject(ctx, c.buildWFSURL(q), "stations_catalog")
-	if err != nil {
-		return nil, err
+		body, err := c.getWFSJSONObject(ctx, c.buildWFSURL(q), "stations_catalog")
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		_, pageFeatures, matchedPtr, err := parseFeatureCollectionStrict(body, "stations_catalog")
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		if page == 0 {
+			declaredTotal = matchedPtr
+		} else if matchedPtr != nil && declaredTotal != nil && *matchedPtr != *declaredTotal {
+			return nil, time.Time{}, &UpstreamError{Message: "MITECO stations catalog changed total matched count during pagination"}
+		}
+		if page > 0 && len(pageFeatures) == 0 {
+			return nil, time.Time{}, &UpstreamError{Message: fmt.Sprintf("MITECO stations catalog pagination stalled at %d of %d stations", len(collected), *declaredTotal)}
+		}
+		collected = append(collected, pageFeatures...)
+		if declaredTotal == nil || len(collected) >= *declaredTotal {
+			break
+		}
+		startIndex = len(collected)
 	}
-	var fc rawFeatureCollection
-	if err := json.Unmarshal(body, &fc); err != nil {
-		return nil, &UpstreamError{Message: "MITECO stations endpoint returned invalid GeoJSON schema"}
-	}
-	stations, err := normalizeStations(fc)
-	if err != nil {
-		return nil, err
+	if declaredTotal != nil && len(collected) < *declaredTotal {
+		return nil, time.Time{}, &UpstreamError{Message: fmt.Sprintf("MITECO stations catalog returned partial dataset (%d of %d matched)", len(collected), *declaredTotal)}
 	}
 
+	stations, err := normalizeStationFeatures(collected)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+
+	fetchedAt := c.nowFunc().UTC()
 	c.cacheMu.Lock()
 	if gen > c.cacheCommittedGen {
 		stored := make([]Station, len(stations))
 		copy(stored, stations)
 		c.cachedStations = stored
-		c.cacheExpiry = c.nowFunc().Add(catalogCacheTTL)
+		c.cacheFetchedAt = fetchedAt
+		c.cacheExpiry = fetchedAt.Add(catalogCacheTTL)
 		c.cacheCommittedGen = gen
+	} else if !c.cacheFetchedAt.IsZero() {
+		fetchedAt = c.cacheFetchedAt
 	}
 	c.cacheMu.Unlock()
 
 	out := make([]Station, len(stations))
 	copy(out, stations)
-	return out, nil
+	return out, fetchedAt, nil
 }
 
 func (c *Client) fetchReadingsLayer(
 	ctx context.Context,
-	poll PollutantInfo,
+	expect readingExpectation,
 	cqlFilter string,
 	limit int,
 	stationByEU map[string]Station,
 	stationByNat map[string]Station,
-) ([]Reading, int, error) {
+) ([]Reading, *int, []string, error) {
+	poll := expect.Pollutant
 	q := url.Values{}
 	q.Set("service", "WFS")
 	q.Set("version", "2.0.0")
@@ -569,13 +970,24 @@ func (c *Client) fetchReadingsLayer(
 	label := "readings_" + poll.Code
 	body, err := c.getWFSJSONObject(ctx, c.buildWFSURL(q), label)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, nil, err
 	}
-	var fc rawFeatureCollection
-	if err := json.Unmarshal(body, &fc); err != nil {
-		return nil, 0, &UpstreamError{Message: fmt.Sprintf("MITECO %s endpoint returned invalid GeoJSON schema", label)}
+	_, features, totalPtr, err := parseFeatureCollectionStrict(body, label)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	return normalizeReadings(poll, fc, stationByEU, stationByNat)
+	readings, warns, err := normalizeReadingFeatures(expect, features, stationByEU, stationByNat)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	// M02: Enforce caller limit locally even if upstream ignores count=.
+	if limit > 0 && len(readings) > limit {
+		readings = readings[:limit]
+	}
+	if readings == nil {
+		readings = []Reading{}
+	}
+	return readings, totalPtr, warns, nil
 }
 
 func (c *Client) getWFSJSONObject(ctx context.Context, endpoint, routeLabel string) ([]byte, error) {
@@ -658,7 +1070,7 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel string) (
 
 	// Classify 403/429 immediately at headers without reading body or retrying.
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		ra := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		ra := sanitizeRetryAfterHeader(resp.Header.Get("Retry-After"))
 		return nil, -1, &nonRetryableError{err: &UpstreamError{
 			StatusCode: resp.StatusCode,
 			Blocked:    true,
@@ -668,8 +1080,9 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel string) (
 	}
 
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		ra := strings.TrimSpace(resp.Header.Get("Retry-After"))
-		wait, ok := parseBoundedRetryAfter(ra, c.nowFunc())
+		rawRA := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		ra := sanitizeRetryAfterHeader(rawRA)
+		wait, ok := parseBoundedRetryAfter(rawRA, c.nowFunc())
 		if !ok {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{
 				StatusCode: resp.StatusCode,
@@ -729,7 +1142,11 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel string) (
 	}
 	// GeoServer may return HTTP 200 with an XML ExceptionReport on certain WFS faults.
 	if trimmed[0] == '<' {
-		if msg := parseOWSExceptionXML(trimmed); msg != "" {
+		xmlSlice := trimmed
+		if len(xmlSlice) > maxExceptionBodyBytes {
+			xmlSlice = xmlSlice[:maxExceptionBodyBytes]
+		}
+		if msg := parseOWSExceptionXML(xmlSlice); msg != "" {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{
 				StatusCode: resp.StatusCode,
 				Message:    fmt.Sprintf("MITECO WFS exception on %s: %s", routeLabel, msg),
@@ -737,10 +1154,27 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel string) (
 		}
 		return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("MITECO WFS response for %s returned XML instead of GeoJSON", routeLabel)}}
 	}
-	if trimmed[0] != '{' || !json.Valid(trimmed) {
+	if trimmed[0] != '{' || !utf8.Valid(trimmed) {
 		return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("MITECO WFS response for %s was not a valid JSON object", routeLabel)}}
 	}
 	return trimmed, 0, nil
+}
+
+// sanitizeRetryAfterHeader keeps only bounded valid RFC 9110 Retry-After tokens (unsigned seconds <=10 digits or valid HTTP-date) (L02).
+func sanitizeRetryAfterHeader(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" || len(val) > 64 {
+		return ""
+	}
+	if len(val) <= 10 && isAllASCIIUnsignedDigits(val) {
+		if _, err := strconv.ParseUint(val, 10, 64); err == nil {
+			return val
+		}
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		return t.UTC().Format(http.TimeFormat)
+	}
+	return ""
 }
 
 func readBoundedOWSException(r io.Reader, contentType string) string {
@@ -755,9 +1189,12 @@ func readBoundedOWSException(r io.Reader, contentType string) string {
 	return parseOWSExceptionXML(b)
 }
 
+// parseOWSExceptionXML extracts bounded diagnostic text from GeoServer XML ExceptionReport (L02).
 func parseOWSExceptionXML(raw []byte) string {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	var texts []string
+	totalRunes := 0
+	truncated := false
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -770,14 +1207,34 @@ func parseOWSExceptionXML(raw []byte) string {
 		if se.Name.Local == "ExceptionText" || se.Name.Local == "ServiceException" {
 			var text string
 			if err := dec.DecodeElement(&text, &se); err == nil {
-				cleaned := cleanSingleLine(text, 240)
-				if cleaned != "" {
-					texts = append(texts, cleaned)
+				cleaned := cleanSingleLine(text, maxExceptionMessageRunes)
+				if cleaned == "" {
+					continue
 				}
+				if len(texts) >= maxExceptionMessages {
+					truncated = true
+					break
+				}
+				rem := maxExceptionTotalRunes - totalRunes
+				if rem <= 0 {
+					truncated = true
+					break
+				}
+				runes := []rune(cleaned)
+				if len(runes) > rem {
+					cleaned = string(runes[:rem])
+					truncated = true
+				}
+				texts = append(texts, cleaned)
+				totalRunes += len([]rune(cleaned))
 			}
 		}
 	}
-	return strings.Join(texts, "; ")
+	out := strings.Join(texts, "; ")
+	if truncated && out != "" {
+		out += " ..."
+	}
+	return out
 }
 
 func cleanSingleLine(s string, maxRunes int) string {
@@ -833,14 +1290,7 @@ func parseBoundedRetryAfter(val string, now time.Time) (time.Duration, bool) {
 	if val == "" {
 		return 0, true
 	}
-	allDigits := true
-	for i := 0; i < len(val); i++ {
-		if val[i] < '0' || val[i] > '9' {
-			allDigits = false
-			break
-		}
-	}
-	if allDigits {
+	if isAllASCIIUnsignedDigits(val) {
 		secs, err := strconv.ParseUint(val, 10, 64)
 		if err != nil || secs > maxRetryAfterSecs {
 			return -1, false

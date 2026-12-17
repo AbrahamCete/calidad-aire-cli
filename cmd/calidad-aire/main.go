@@ -46,15 +46,13 @@ func resolveVersion() string {
 	return "dev"
 }
 
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
+func runMain(ctx context.Context, args []string, lookupEnv func(string) (string, bool), stdin io.Reader, stdout, stderr io.Writer) int {
 	var opts []aire.ClientOption
-	if envURL := strings.TrimSpace(os.Getenv("CALIDAD_AIRE_BASE_URL")); envURL != "" {
+	// M10: Fail closed when CALIDAD_AIRE_BASE_URL is explicitly present (even if blank/whitespace).
+	if envURL, present := lookupEnv("CALIDAD_AIRE_BASE_URL"); present {
 		validated, err := aire.ValidateLoopbackBaseURL(envURL)
 		if err != nil {
-			os.Exit(cli.WriteError(os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))
+			return cli.WriteError(stderr, cli.EffectiveHumanFlag(args), err)
 		}
 		opts = append(opts, aire.WithBaseURL(validated))
 	}
@@ -63,12 +61,22 @@ func main() {
 	app := &cli.App{
 		Version: ver,
 		Client:  aire.NewClient(opts...),
-		Stdin:   os.Stdin,
-		Stdout:  os.Stdout,
-		Stderr:  os.Stderr,
+		Stdin:   stdin,
+		Stdout:  stdout,
+		Stderr:  stderr,
 		RunMCP: func(ctx context.Context, c *aire.Client, in io.Reader, out io.Writer) error {
 			return mcp.ServeStdio(ctx, c, ver, in, out)
 		},
 	}
-	os.Exit(app.Run(ctx, os.Args[1:]))
+	return app.Run(ctx, args)
+}
+
+func main() {
+	// M11: Ignore SIGPIPE on Unix so closed stdout pipes surface EPIPE as exit 1 with structured error.
+	initPipeSignals()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	os.Exit(runMain(ctx, os.Args[1:], os.LookupEnv, os.Stdin, os.Stdout, os.Stderr))
 }

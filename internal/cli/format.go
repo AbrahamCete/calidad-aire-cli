@@ -10,14 +10,15 @@ import (
 	"github.com/AbrahamCete/calidad-aire-cli/internal/aire"
 )
 
-// sanitizeText removes ANSI escape sequences (CSI/OSC/ESC), ASCII/C1 control chars,
-// Unicode BiDi overrides/isolates/marks, and Unicode line/paragraph separators.
+// sanitizeText removes ANSI escape sequences (7-bit ESC CSI/OSC and 8-bit C1 CSI/OSC),
+// ASCII/C1 control chars, Unicode BiDi overrides/isolates/marks, and Unicode line/paragraph separators.
 func sanitizeText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	runes := []rune(s)
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
+		// 7-bit ESC sequences
 		if r == 0x1b {
 			if i+1 < len(runes) {
 				next := runes[i+1]
@@ -31,7 +32,7 @@ func sanitizeText(s string) string {
 				if next == ']' {
 					i += 2
 					for i < len(runes) {
-						if runes[i] == 0x07 {
+						if runes[i] == 0x07 || runes[i] == 0x9c {
 							break
 						}
 						if runes[i] == 0x1b && i+1 < len(runes) && runes[i+1] == '\\' {
@@ -41,6 +42,29 @@ func sanitizeText(s string) string {
 						i++
 					}
 					continue
+				}
+				i++
+			}
+			continue
+		}
+		// 8-bit C1 CSI (U+009B) payload consumption through final byte 0x40..0x7E (L04).
+		if r == 0x9b {
+			i++
+			for i < len(runes) && (runes[i] < 0x40 || runes[i] > 0x7e) {
+				i++
+			}
+			continue
+		}
+		// 8-bit C1 OSC (U+009D) payload consumption through ST (U+009C), BEL (0x07), or ESC \ (L04).
+		if r == 0x9d {
+			i++
+			for i < len(runes) {
+				if runes[i] == 0x9c || runes[i] == 0x07 {
+					break
+				}
+				if runes[i] == 0x1b && i+1 < len(runes) && runes[i+1] == '\\' {
+					i++
+					break
 				}
 				i++
 			}
@@ -71,7 +95,9 @@ func writeJSON(w io.Writer, v any) error {
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	_, err := w.Write(buf.Bytes())
+	// L04: Escape DEL, C1, BiDi, and Unicode line/paragraph controls on successful stdout JSON
+	// identically to stderr JSON while keeping decoded JSON strings byte-for-byte identical.
+	_, err := w.Write(escapeJSONDisplayControls(buf.Bytes()))
 	return err
 }
 
@@ -93,6 +119,27 @@ func formatReadingValue(v *float64) string {
 func formatSituationCode(v *int) string {
 	if v == nil {
 		return "-"
+	}
+	return fmt.Sprintf("%d", *v)
+}
+
+func formatCoordsShort(lat, lon *float64) string {
+	if lat == nil || lon == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%.4f,%.4f", *lat, *lon)
+}
+
+func formatCoordsDetail(lat, lon *float64) string {
+	if lat == nil || lon == nil {
+		return "unavailable"
+	}
+	return fmt.Sprintf("%.6f, %.6f (WGS84 / EPSG:4326)", *lat, *lon)
+}
+
+func formatTotalAvailable(v *int) string {
+	if v == nil {
+		return "unknown"
 	}
 	return fmt.Sprintf("%d", *v)
 }
@@ -125,15 +172,14 @@ func renderStationsHuman(w io.Writer, res *aire.StationListResult) error {
 	fmt.Fprintf(&buf, "%-8s  %-8s  %-26s  %-20s  %-22s  %-15s  %s\n",
 		"CODE", "NATIONAL", "NAME", "MUNICIPALITY", "CCAA", "TIMEZONE", "COORDS")
 	for _, st := range res.Stations {
-		fmt.Fprintf(&buf, "%-8s  %-8s  %-26s  %-20s  %-22s  %-15s  %.4f,%.4f\n",
+		fmt.Fprintf(&buf, "%-8s  %-8s  %-26s  %-20s  %-22s  %-15s  %s\n",
 			fallbackDash(st.EuropeanCode),
 			fallbackDash(st.NationalCode),
 			truncate(fallbackDash(st.Name), 26),
 			truncate(fallbackDash(st.Municipality), 20),
 			truncate(fallbackDash(st.CCAA), 22),
 			sanitizeText(st.Timezone),
-			st.Latitude,
-			st.Longitude,
+			formatCoordsShort(st.Latitude, st.Longitude),
 		)
 	}
 	_, err := w.Write(buf.Bytes())
@@ -145,8 +191,11 @@ func renderStationDetailHuman(w io.Writer, res *aire.StationDetailResult) error 
 	st := res.Station
 	fmt.Fprintf(&buf, "Station:      %s (%s / %s)\n", sanitizeText(st.Name), fallbackDash(st.EuropeanCode), fallbackDash(st.NationalCode))
 	fmt.Fprintf(&buf, "Location:     %s | Province: %s | CCAA: %s\n", fallbackDash(st.Municipality), fallbackDash(st.Province), fallbackDash(st.CCAA))
-	fmt.Fprintf(&buf, "Coordinates:  %.6f, %.6f (WGS84 / EPSG:4326) | Timezone: %s\n", st.Latitude, st.Longitude, sanitizeText(st.Timezone))
+	fmt.Fprintf(&buf, "Coordinates:  %s | Timezone: %s\n", formatCoordsDetail(st.Latitude, st.Longitude), sanitizeText(st.Timezone))
 	fmt.Fprintf(&buf, "Retrieved:    %s\n", sanitizeText(res.RetrievedAt))
+	for _, warn := range res.Warnings {
+		fmt.Fprintf(&buf, "Warning:      %s\n", sanitizeText(warn))
+	}
 	if len(res.LatestReadings) == 0 {
 		fmt.Fprintln(&buf, "\nNo hourly readings currently available for this station across NO2/O3/PM10/PM2.5/SO2.")
 		_, err := w.Write(buf.Bytes())
@@ -170,8 +219,8 @@ func renderStationDetailHuman(w io.Writer, res *aire.StationDetailResult) error 
 
 func renderReadingsHuman(w io.Writer, res *aire.ReadingsResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "MITECO Hourly %s (%s) Readings — showing %d (WFS total matched: %d)\n",
-		sanitizeText(res.Pollutant.DisplayName), sanitizeText(res.Pollutant.Name), res.Count, res.TotalAvailable)
+	fmt.Fprintf(&buf, "MITECO Hourly %s (%s) Readings — showing %d (WFS total matched: %s)\n",
+		sanitizeText(res.Pollutant.DisplayName), sanitizeText(res.Pollutant.Name), res.Count, formatTotalAvailable(res.TotalAvailable))
 	if res.Station != nil {
 		fmt.Fprintf(&buf, "Station: %s (%s, %s)\n", sanitizeText(res.Station.Name), sanitizeText(res.Station.EuropeanCode), fallbackDash(res.Station.Municipality))
 	} else if res.Municipality != "" {

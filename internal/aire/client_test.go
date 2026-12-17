@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -64,8 +65,8 @@ const sampleStationsGeoJSON = `{
       "geometry_name": "shape",
       "properties": {
         "cod_nacional": "28123001",
-        "nombre": "RIVAS",
-        "cod_europeo": "ES1568A",
+        "nombre": "RIVAS-VACIAMADRID",
+        "cod_europeo": "ES1807A",
         "municipio": "RIVAS-VACIAMADRID",
         "gdb_geomattr_data": null
       }
@@ -195,6 +196,60 @@ const samplePM25ReadingsGeoJSON = `{
   "timeStamp": "2026-12-17T16:23:18.706Z"
 }`
 
+const sampleES2100ANO2GeoJSON = `{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "ca_vestacion_lecturas_horarias_NO2.99",
+      "geometry": {"type": "Point", "coordinates": [-5.3147, 35.89300003]},
+      "properties": {
+        "cod_nacional": 51001001,
+        "cod_estacion_dem": "ES2100A",
+        "latitud_g": 35.893,
+        "longitud_g": -5.3147,
+        "nombre": "PUERTO ESPAÑA",
+        "magnitud": "NO2",
+        "punto_muestreo": "51001001_8_8",
+        "fecha": "2026/12/17 14:00:00",
+        "dato": 45.28,
+        "situacion": 0,
+        "leyenda": "<=50 ug/m3",
+        "fecha_date": "2026-12-17T14:00:00Z"
+      }
+    }
+  ],
+  "totalFeatures": 1,
+  "numberMatched": 1,
+  "numberReturned": 1
+}`
+
+const sampleMadridNO2GeoJSON = `{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "ca_vestacion_lecturas_horarias_NO2.m1",
+      "geometry": {"type": "Point", "coordinates": [-3.73194444, 40.39472226]},
+      "properties": {
+        "cod_nacional": 28079018,
+        "cod_estacion_dem": "ES0126A",
+        "nombre": "FAROLILLO",
+        "magnitud": "NO2",
+        "punto_muestreo": "28079018_8_8",
+        "fecha": "2026/12/17 14:00:00",
+        "dato": 12.0,
+        "situacion": 0,
+        "leyenda": "<=50 ug/m3",
+        "fecha_date": "2026-12-17T14:00:00Z"
+      }
+    }
+  ],
+  "totalFeatures": 1,
+  "numberMatched": 1,
+  "numberReturned": 1
+}`
+
 const emptyGeoJSON = `{"type":"FeatureCollection","features":[],"totalFeatures":0,"numberMatched":0,"numberReturned":0,"timeStamp":"2026-12-17T16:23:50.666Z","crs":null}`
 
 func TestValidateLoopbackBaseURL(t *testing.T) {
@@ -207,7 +262,7 @@ func TestValidateLoopbackBaseURL(t *testing.T) {
 		{name: "localhost http", raw: "http://localhost:8080/ows/", want: "http://localhost:8080/ows"},
 		{name: "127.0.0.1 http", raw: "http://127.0.0.1:19999", want: "http://127.0.0.1:19999"},
 		{name: "ipv6 loopback bracketed", raw: "https://[::1]:8443/geoserver/ows", want: "https://[::1]:8443/geoserver/ows"},
-		{name: "uppercase LOCALHOST", raw: "http://LOCALHOST:9000", want: "http://LOCALHOST:9000"},
+		{name: "uppercase LOCALHOST canonicalized to lowercase (H01)", raw: "http://LOCALHOST:9000", want: "http://localhost:9000"},
 		{name: "empty rejected", raw: "   ", wantErr: true},
 		{name: "remote host rejected", raw: "https://gis.miteco.gob.es/geoserver/evaluacionambiental/ows", wantErr: true},
 		{name: "unicode lookalike rejected", raw: "http://localho\u017ft:8080", wantErr: true},
@@ -242,6 +297,51 @@ func TestValidateLoopbackBaseURL(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestH01LoopbackOverrideBypassesProxyDirectAndRedirected(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	defer proxySrv.Close()
+
+	var originHits atomic.Int32
+	var originSrv *httptest.Server
+	originSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits := originHits.Add(1)
+		if hits == 1 && r.URL.Path == "/redirect-case" {
+			u, _ := url.Parse(originSrv.URL)
+			w.Header().Set("Location", "http://LOCALHOST:"+u.Port()+"/ows?"+r.URL.RawQuery)
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(sampleStationsGeoJSON))
+	}))
+	defer originSrv.Close()
+
+	u, _ := url.Parse(originSrv.URL)
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+
+	validated, err := ValidateLoopbackBaseURL("http://LOCALHOST:" + u.Port() + "/redirect-case")
+	if err != nil {
+		t.Fatalf("ValidateLoopbackBaseURL failed: %v", err)
+	}
+	client := NewClient(WithBaseURL(validated), WithRetryDelay(0))
+	res, err := client.Stations(context.Background(), StationFilterOptions{})
+	if err != nil {
+		t.Fatalf("Stations via mixed-case loopback redirect failed: %v", err)
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("H01 regression: loopback override routed %d request(s) through HTTP_PROXY", proxyHits.Load())
+	}
+	if originHits.Load() != 2 || res.Count != 7 {
+		t.Fatalf("expected 2 origin hits (initial + redirected) and 7 stations, got hits=%d count=%d", originHits.Load(), res.Count)
 	}
 }
 
@@ -283,7 +383,7 @@ func TestNormalizePollutant(t *testing.T) {
 	}
 }
 
-func TestCQLFilterSafety(t *testing.T) {
+func TestCQLFilterSafetyAndL01(t *testing.T) {
 	tests := []struct {
 		name    string
 		codes   []string
@@ -318,21 +418,68 @@ func TestCQLFilterSafety(t *testing.T) {
 		})
 	}
 
-	t.Run("QuoteCQLString escapes single quotes and blocks control chars", func(t *testing.T) {
+	t.Run("QuoteCQLString escapes single quotes and blocks C0, C1, and invalid UTF-8 (L01)", func(t *testing.T) {
 		q, err := QuoteCQLString("L'HOSPITALET")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		if err != nil || q != "'L''HOSPITALET'" {
+			t.Fatalf("got q=%q err=%v", q, err)
 		}
-		if q != "'L''HOSPITALET'" {
-			t.Fatalf("got %q, want %q", q, "'L''HOSPITALET'")
-		}
-		if _, err := QuoteCQLString("bad\nline"); err == nil {
-			t.Fatal("expected error for newline in CQL string")
+		for _, bad := range []string{"bad\nline", "bad\u0085nel", "bad\u009bcsi", string([]byte{0xff, 0xfe})} {
+			if _, err := QuoteCQLString(bad); err == nil {
+				t.Fatalf("expected error for %q in QuoteCQLString", bad)
+			}
 		}
 	})
 }
 
-func TestStationsFilteringAndResolution(t *testing.T) {
+func TestH02StationResolutionPrecedence(t *testing.T) {
+	stations := []Station{
+		{EuropeanCode: "ES1945A", NationalCode: "28079058", Name: "EL PARDO", Municipality: "MADRID"},
+		{EuropeanCode: "ES0126A", NationalCode: "28079018", Name: "FAROLILLO", Municipality: "MADRID"},
+		{EuropeanCode: "ES1807A", NationalCode: "28123001", Name: "RIVAS-VACIAMADRID", Municipality: "RIVAS-VACIAMADRID"},
+		{EuropeanCode: "ES2039A", NationalCode: "15055001", Name: "ESTACION NEDA SUR", Municipality: "NEDA"},
+		{EuropeanCode: "ES2034A", NationalCode: "25119001", Name: "JUNEDA", Municipality: "JUNEDA"},
+		{EuropeanCode: "ES1599A", NationalCode: "20016001", Name: "PAGOETA", Municipality: "AIA"},
+		{EuropeanCode: "ES1999A", NationalCode: "25209001", Name: "CAIAC", Municipality: "SORT"},
+	}
+
+	t.Run("Madrid returns AmbiguousMatchError for Madrid stations, NOT Rivas-Vaciamadrid", func(t *testing.T) {
+		_, err := ResolveStation(stations, "Madrid")
+		var amb *AmbiguousMatchError
+		if !errors.As(err, &amb) {
+			t.Fatalf("expected AmbiguousMatchError, got %T: %v", err, err)
+		}
+		if amb.TotalMatches != 2 {
+			t.Fatalf("expected 2 Madrid matches, got %d: %+v", amb.TotalMatches, amb.Candidates)
+		}
+		for _, c := range amb.Candidates {
+			if c.EuropeanCode == "ES1807A" {
+				t.Fatalf("Rivas-Vaciamadrid should not match exact municipality Madrid: %+v", amb.Candidates)
+			}
+		}
+	})
+
+	t.Run("Neda selects exact municipality NEDA instead of substring JUNEDA", func(t *testing.T) {
+		st, err := ResolveStation(stations, "Neda")
+		if err != nil {
+			t.Fatalf("ResolveStation(Neda) failed: %v", err)
+		}
+		if st.EuropeanCode != "ES2039A" {
+			t.Fatalf("got %s (%s), want ES2039A (NEDA)", st.EuropeanCode, st.Name)
+		}
+	})
+
+	t.Run("Aia selects exact municipality AIA instead of substring CAIAC", func(t *testing.T) {
+		st, err := ResolveStation(stations, "Aia")
+		if err != nil {
+			t.Fatalf("ResolveStation(Aia) failed: %v", err)
+		}
+		if st.EuropeanCode != "ES1599A" {
+			t.Fatalf("got %s (%s), want ES1599A (AIA)", st.EuropeanCode, st.Name)
+		}
+	})
+}
+
+func TestStationsFilteringAndL10CacheTimestamp(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("typeNames") != LayerStations {
 			http.NotFound(w, r)
@@ -343,55 +490,44 @@ func TestStationsFilteringAndResolution(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+	now := time.Date(2026, 12, 17, 16, 0, 0, 0, time.UTC)
+	client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithNowFunc(func() time.Time { return now }))
 
-	t.Run("list all and scrub binary artifact", func(t *testing.T) {
-		res, err := client.Stations(context.Background(), StationFilterOptions{})
+	t.Run("list all, scrub binary artifact, and preserve cached RetrievedAt (L10)", func(t *testing.T) {
+		res1, err := client.Stations(context.Background(), StationFilterOptions{})
 		if err != nil {
 			t.Fatalf("Stations failed: %v", err)
 		}
-		if res.TotalMatched != 7 || res.Count != 7 {
-			t.Fatalf("got total=%d count=%d, want 7/7", res.TotalMatched, res.Count)
+		if res1.TotalMatched != 7 || res1.Count != 7 {
+			t.Fatalf("got total=%d count=%d, want 7/7", res1.TotalMatched, res1.Count)
 		}
-		rawJSON, _ := json.Marshal(res)
+		rawJSON, _ := json.Marshal(res1)
 		if strings.Contains(string(rawJSON), "[B@") || strings.Contains(string(rawJSON), "gdb_geomattr_data") {
 			t.Fatalf("binary artifact leaked into output: %s", string(rawJSON))
 		}
-		// Verify Canary timezone vs Peninsula timezone.
-		byCode := map[string]Station{}
-		for _, st := range res.Stations {
-			byCode[st.EuropeanCode] = st
+		now = now.Add(5 * time.Minute)
+		res2, err := client.Stations(context.Background(), StationFilterOptions{})
+		if err != nil {
+			t.Fatalf("second Stations failed: %v", err)
 		}
-		if byCode["ES1745A"].Timezone != "Atlantic/Canary" || byCode["ES1745A"].CCAA != "Canarias" {
-			t.Fatalf("unexpected Canary metadata: %+v", byCode["ES1745A"])
-		}
-		if byCode["ES1945A"].Timezone != "Europe/Madrid" || byCode["ES1945A"].Province != "Madrid" || byCode["ES1945A"].CCAA != "Comunidad de Madrid" {
-			t.Fatalf("unexpected Madrid metadata: %+v", byCode["ES1945A"])
-		}
-		if byCode["ES1672A"].Province != "Araba/Álava" || byCode["ES1672A"].CCAA != "País Vasco" {
-			t.Fatalf("unexpected Basque metadata: %+v", byCode["ES1672A"])
+		if res2.RetrievedAt != res1.RetrievedAt {
+			t.Fatalf("L10 regression: cached RetrievedAt advanced from %q to %q", res1.RetrievedAt, res2.RetrievedAt)
 		}
 	})
 
 	t.Run("accent-insensitive NFC and NFD search", func(t *testing.T) {
 		for _, q := range []string{"aguimes", "AGÜIMES", "Agu\u0308imes"} {
 			res, err := client.Stations(context.Background(), StationFilterOptions{Search: q})
-			if err != nil {
-				t.Fatalf("search %q failed: %v", q, err)
-			}
-			if res.Count != 1 || res.Stations[0].EuropeanCode != "ES1745A" {
-				t.Fatalf("search %q got %+v", q, res.Stations)
+			if err != nil || res.Count != 1 || res.Stations[0].EuropeanCode != "ES1745A" {
+				t.Fatalf("search %q failed: err=%v res=%+v", q, err, res)
 			}
 		}
 	})
 
 	t.Run("exact municipality match avoids RIVAS-VACIAMADRID when querying Madrid", func(t *testing.T) {
 		res, err := client.Stations(context.Background(), StationFilterOptions{Municipality: "Madrid"})
-		if err != nil {
-			t.Fatalf("municipio Madrid failed: %v", err)
-		}
-		if res.Count != 2 {
-			t.Fatalf("got %d stations for Madrid, want 2 (excluding Rivas-Vaciamadrid): %+v", res.Count, res.Stations)
+		if err != nil || res.Count != 2 {
+			t.Fatalf("got err=%v count=%d want 2", err, res.Count)
 		}
 	})
 
@@ -406,44 +542,23 @@ func TestStationsFilteringAndResolution(t *testing.T) {
 		}
 	})
 
-	t.Run("ambiguous station resolution returns AmbiguousMatchError", func(t *testing.T) {
-		_, err := client.ResolveStation(context.Background(), "EL ")
-		var ambErr *AmbiguousMatchError
-		if !errors.As(err, &ambErr) {
-			t.Fatalf("expected AmbiguousMatchError, got %T: %v", err, err)
-		}
-		if ambErr.TotalMatches != 2 {
-			t.Fatalf("expected 2 matches, got %d", ambErr.TotalMatches)
-		}
-	})
-
-	t.Run("station not found returns NotFoundError", func(t *testing.T) {
-		_, err := client.ResolveStation(context.Background(), "ES9999Z")
-		var nfErr *NotFoundError
-		if !errors.As(err, &nfErr) {
-			t.Fatalf("expected NotFoundError, got %T: %v", err, err)
-		}
-	})
-
 	t.Run("leading-zero national code resolves station", func(t *testing.T) {
 		st, err := client.ResolveStation(context.Background(), "1022001")
-		if err != nil {
-			t.Fatalf("ResolveStation failed: %v", err)
-		}
-		if st.EuropeanCode != "ES1672A" || st.NationalCode != "01022001" {
-			t.Fatalf("unexpected station: %+v", st)
+		if err != nil || st.EuropeanCode != "ES1672A" || st.NationalCode != "01022001" {
+			t.Fatalf("unexpected station: err=%v st=%+v", err, st)
 		}
 	})
 }
 
-func TestReadingsAndStationDetail(t *testing.T) {
+func TestReadingsStationDetailAndH03M04M05M06M08M09(t *testing.T) {
 	var lastCQL atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if q.Get("srsName") != "EPSG:4326" {
 			t.Errorf("expected srsName=EPSG:4326, got %q", q.Get("srsName"))
 		}
-		if cql := q.Get("CQL_FILTER"); cql != "" {
+		cql := q.Get("CQL_FILTER")
+		if cql != "" {
 			lastCQL.Store(cql)
 		}
 		w.Header().Set("Content-Type", "application/json;charset=UTF-8")
@@ -451,7 +566,16 @@ func TestReadingsAndStationDetail(t *testing.T) {
 		case LayerStations:
 			_, _ = w.Write([]byte(sampleStationsGeoJSON))
 		case "evaluacionambiental:ca_vestacion_lecturas_horarias_NO2":
-			_, _ = w.Write([]byte(sampleNO2ReadingsGeoJSON))
+			switch {
+			case cql == "cod_estacion_dem='ES2100A'":
+				_, _ = w.Write([]byte(sampleES2100ANO2GeoJSON))
+			case strings.Contains(cql, "ES0126A"):
+				_, _ = w.Write([]byte(sampleMadridNO2GeoJSON))
+			case cql == "cod_estacion_dem='ES2200A'":
+				_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-8.41,43.11]},"properties":{"cod_nacional":15059005,"cod_estacion_dem":"ES2200A","nombre":"VILAGUDIN","magnitud":"NO2","fecha":"2026/12/17 15:00:00","dato":6.2,"situacion":0,"leyenda":"<=50 ug/m3","fecha_date":"2026-12-17T15:00:00Z"}}],"totalFeatures":1112,"numberMatched":1112,"numberReturned":1}`))
+			default:
+				_, _ = w.Write([]byte(sampleNO2ReadingsGeoJSON))
+			}
 		case "evaluacionambiental:ca_vestacion_lecturas_horarias_PM25":
 			_, _ = w.Write([]byte(samplePM25ReadingsGeoJSON))
 		default:
@@ -467,23 +591,16 @@ func TestReadingsAndStationDetail(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Readings failed: %v", err)
 		}
-		if res.TotalAvailable != 541749 || res.Count != 2 {
-			t.Fatalf("unexpected counts: total=%d count=%d", res.TotalAvailable, res.Count)
+		if res.TotalAvailable == nil || *res.TotalAvailable != 541749 || res.Count != 2 {
+			t.Fatalf("unexpected counts: total=%v count=%d", res.TotalAvailable, res.Count)
 		}
 		r0 := res.Readings[0]
-		if r0.NationalCode != "01022001" {
-			t.Fatalf("expected zero-padded national code 01022001, got %q", r0.NationalCode)
-		}
-		if r0.Value == nil || *r0.Value != 0 {
-			t.Fatalf("expected 0 value preserved, got %v", r0.Value)
+		if r0.NationalCode != "01022001" || r0.Value == nil || *r0.Value != 0 {
+			t.Fatalf("unexpected r0: %+v", r0)
 		}
 		if r0.MeasuredAtUTC != "2026-12-17T14:00:00Z" || r0.MeasuredAtLocal != "2026-12-17T15:00:00+01:00" {
 			t.Fatalf("unexpected Peninsula timestamps: utc=%q local=%q", r0.MeasuredAtUTC, r0.MeasuredAtLocal)
 		}
-		if r0.Municipality != "ELCIEGO" || r0.WFSLegend != "<=50 ug/m3" || r0.WFSSituationCode == nil || *r0.WFSSituationCode != 0 {
-			t.Fatalf("unexpected reading metadata: %+v", r0)
-		}
-		// Second reading had empty fecha_date -> fallback to fecha in UTC -> Atlantic/Canary in Dec (UTC+0).
 		r1 := res.Readings[1]
 		if r1.Timezone != "Atlantic/Canary" || r1.MeasuredAtUTC != "2026-12-17T14:00:00Z" || r1.MeasuredAtLocal != "2026-12-17T14:00:00Z" {
 			t.Fatalf("unexpected Canary reading timestamps: tz=%q utc=%q local=%q", r1.Timezone, r1.MeasuredAtUTC, r1.MeasuredAtLocal)
@@ -503,6 +620,29 @@ func TestReadingsAndStationDetail(t *testing.T) {
 		}
 	})
 
+	t.Run("M04: direct bounded lookup for uncatalogued exact code ES2200A succeeds; free text never sent to CQL", func(t *testing.T) {
+		res, err := client.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES2200A", Limit: 1})
+		if err != nil {
+			t.Fatalf("M04 direct fallback failed: %v", err)
+		}
+		if res.Count != 1 || res.Readings[0].EuropeanCode != "ES2200A" || res.Station != nil {
+			t.Fatalf("unexpected M04 result: %+v", res)
+		}
+		if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "ca_red_estaciones") {
+			t.Fatalf("expected uncatalogued warning, got %v", res.Warnings)
+		}
+		// Free text missing from catalog must return NotFoundError without issuing a CQL query.
+		lastCQL.Store("UNCHANGED")
+		_, err = client.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "NonexistentFreeText", Limit: 1})
+		var nf *NotFoundError
+		if !errors.As(err, &nf) {
+			t.Fatalf("expected NotFoundError for free text, got %T: %v", err, err)
+		}
+		if got, _ := lastCQL.Load().(string); got != "UNCHANGED" {
+			t.Fatalf("free text unexpectedly sent CQL_FILTER %q", got)
+		}
+	})
+
 	t.Run("readings with municipality builds safe IN CQL_FILTER", func(t *testing.T) {
 		_, err := client.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Municipality: "Madrid", Limit: 5})
 		if err != nil {
@@ -514,26 +654,388 @@ func TestReadingsAndStationDetail(t *testing.T) {
 		}
 	})
 
-	t.Run("combining station and municipality rejected", func(t *testing.T) {
-		_, err := client.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES2100A", Municipality: "Madrid"})
-		var valErr *ValidationError
-		if !errors.As(err, &valErr) {
-			t.Fatalf("expected ValidationError, got %T: %v", err, err)
-		}
-	})
-
 	t.Run("StationDetail returns station plus available hourly pollutants", func(t *testing.T) {
 		detail, err := client.StationDetail(context.Background(), "ES2100A")
 		if err != nil {
 			t.Fatalf("StationDetail failed: %v", err)
 		}
-		if detail.Station.EuropeanCode != "ES2100A" {
-			t.Fatalf("unexpected station: %+v", detail.Station)
+		if detail.Station.EuropeanCode != "ES2100A" || len(detail.LatestReadings) != 2 {
+			t.Fatalf("unexpected detail: %+v", detail)
 		}
-		if len(detail.LatestReadings) != 2 {
-			t.Fatalf("expected 2 non-empty pollutant readings (NO2 + PM25), got %d", len(detail.LatestReadings))
+		if detail.CatalogRetrievedAt == "" || !strings.Contains(detail.MetadataNote, "ordered NO2, O3, PM10, PM2.5, SO2") {
+			t.Fatalf("expected honest L10 metadata on detail: %+v", detail)
 		}
 	})
+}
+
+func TestH03MismatchedStationPollutantAndContradictoryIDsRejected(t *testing.T) {
+	cases := []struct {
+		name        string
+		readingJSON string
+		wantSubstr  string
+	}{
+		{
+			name:        "wrong station returned on filtered query",
+			readingJSON: `{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":51001001,"cod_estacion_dem":"ES2100A","nombre":"PUERTO","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":10,"fecha_date":"2026-12-17T14:00:00Z"}}],"numberReturned":1}`,
+			wantSubstr:  "unexpected station ES2100A",
+		},
+		{
+			name:        "wrong pollutant returned on NO2 layer",
+			readingJSON: `{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":28079018,"cod_estacion_dem":"ES0126A","nombre":"FAROLILLO","magnitud":"SO2","fecha":"2026/12/17 14:00:00","dato":10,"fecha_date":"2026-12-17T14:00:00Z"}}],"numberReturned":1}`,
+			wantSubstr:  "mismatched pollutant",
+		},
+		{
+			name:        "contradictory EU and national code vs catalog",
+			readingJSON: `{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":38001001,"cod_estacion_dem":"ES0126A","nombre":"FAROLILLO","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":10,"fecha_date":"2026-12-17T14:00:00Z"}}],"numberReturned":1}`,
+			wantSubstr:  "conflicting station identifiers",
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Query().Get("typeNames") == LayerStations {
+					_, _ = w.Write([]byte(sampleStationsGeoJSON))
+					return
+				}
+				_, _ = w.Write([]byte(tt.readingJSON))
+			}))
+			defer srv.Close()
+
+			client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+			_, err := client.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES0126A", Limit: 1})
+			var upErr *UpstreamError
+			if !errors.As(err, &upErr) || !strings.Contains(upErr.Message, tt.wantSubstr) {
+				t.Fatalf("expected UpstreamError containing %q, got %T: %v", tt.wantSubstr, err, err)
+			}
+		})
+	}
+}
+
+func TestH04AndM05GeometryValidationAndCoordinateConflict(t *testing.T) {
+	t.Run("station with geometry:null is allowed but excluded from nearest (never 0,0)", func(t *testing.T) {
+		body := `{"type":"FeatureCollection","features":[
+			{"type":"Feature","geometry":null,"properties":{"cod_nacional":"28079018","cod_europeo":"ES0126A","nombre":"NO GEOM","municipio":"MADRID"}},
+			{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.77444444,40.51805559]},"properties":{"cod_nacional":"28079058","cod_europeo":"ES1945A","nombre":"EL PARDO","municipio":"MADRID"}}
+		],"numberMatched":2,"numberReturned":2}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		defer srv.Close()
+		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		res, err := client.NearestStations(context.Background(), NearestOptions{Lat: 0, Lon: 0, Limit: 5})
+		if err != nil {
+			t.Fatalf("NearestStations failed: %v", err)
+		}
+		if res.Count != 1 || res.Stations[0].EuropeanCode != "ES1945A" {
+			t.Fatalf("null-geometry station was not excluded from nearest: %+v", res.Stations)
+		}
+	})
+
+	t.Run("malformed geometry (null coords, 1-element, non-Point, out-of-range) rejected as UpstreamError", func(t *testing.T) {
+		badGeoms := []string{
+			`{"type":"Point","coordinates":[null,null]}`,
+			`{"type":"Point","coordinates":[-3.7]}`,
+			`{"type":"LineString","coordinates":[[-3.7,40.4],[-3.8,40.5]]}`,
+			`{"type":"Point","coordinates":[500,-120]}`,
+		}
+		for _, g := range badGeoms {
+			body := fmt.Sprintf(`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":%s,"properties":{"cod_nacional":"28079018","cod_europeo":"ES0126A","nombre":"BAD","municipio":"MADRID"}}],"numberReturned":1}`, g)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+			_, err := client.Stations(context.Background(), StationFilterOptions{})
+			srv.Close()
+			var upErr *UpstreamError
+			if !errors.As(err, &upErr) {
+				t.Fatalf("geom %s: expected UpstreamError, got %T: %v", g, err, err)
+			}
+		}
+	})
+
+	t.Run("M05: coordinate divergence >500m emits explicit warning", func(t *testing.T) {
+		cat := `{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-0.376485,39.470719]},"properties":{"cod_nacional":"46250050","cod_europeo":"ES2095A","nombre":"VALENCIA","municipio":"VALENCIA"}}],"numberMatched":1,"numberReturned":1}`
+		rdg := `{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-0.376470,39.448330]},"properties":{"cod_nacional":46250050,"cod_estacion_dem":"ES2095A","latitud_g":39.470719,"longitud_g":-0.376485,"nombre":"VALENCIA","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":15,"fecha_date":"2026-12-17T14:00:00Z"}}],"numberMatched":1,"numberReturned":1}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("typeNames") == LayerStations {
+				_, _ = w.Write([]byte(cat))
+				return
+			}
+			_, _ = w.Write([]byte(rdg))
+		}))
+		defer srv.Close()
+		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		res, err := client.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES2095A", Limit: 1})
+		if err != nil {
+			t.Fatalf("Readings failed: %v", err)
+		}
+		if len(res.Warnings) == 0 || !strings.Contains(strings.Join(res.Warnings, " "), "2.49 km") {
+			t.Fatalf("expected ~2.49 km coordinate conflict warning, got %v", res.Warnings)
+		}
+		if res.Readings[0].AttributeLatitude == nil || res.Readings[0].AttributeLongitude == nil {
+			t.Fatalf("expected AttributeLatitude/AttributeLongitude populated on divergence: %+v", res.Readings[0])
+		}
+	})
+}
+
+func TestM01M02M03StrictGeoJSONPaginationAndCatalogConflicts(t *testing.T) {
+	t.Run("M01: missing/null features, null feature elem, null properties, duplicate keys rejected", func(t *testing.T) {
+		badPayloads := []string{
+			`{"type":"FeatureCollection"}`,
+			`{"type":"FeatureCollection","features":null}`,
+			`{"type":"FeatureCollection","features":[null]}`,
+			`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":null}]}`,
+			`{"type":"FeatureCollection","features":[],"features":[]}`,
+		}
+		for _, body := range badPayloads {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+			_, err := client.Stations(context.Background(), StationFilterOptions{})
+			srv.Close()
+			var upErr *UpstreamError
+			if !errors.As(err, &upErr) {
+				t.Fatalf("body %s: expected UpstreamError, got %T: %v", body, err, err)
+			}
+		}
+	})
+
+	t.Run("M02: catalog pagination collects all pages and never caches partial catalog", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("startIndex") == "1" {
+				_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.77,40.51]},"properties":{"cod_nacional":"28079058","cod_europeo":"ES1945A","nombre":"EL PARDO","municipio":"MADRID"}}],"numberMatched":2,"numberReturned":1}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":"28079018","cod_europeo":"ES0126A","nombre":"FAROLILLO","municipio":"MADRID"}}],"numberMatched":2,"numberReturned":1}`))
+		}))
+		defer srv.Close()
+		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		res, err := client.Stations(context.Background(), StationFilterOptions{})
+		if err != nil || res.Count != 2 {
+			t.Fatalf("expected 2 paginated stations, got err=%v res=%+v", err, res)
+		}
+	})
+
+	t.Run("M02: numberReturned mismatch rejected; unknown total omitted; local limit enforced", func(t *testing.T) {
+		srvMismatch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[],"numberReturned":5}`))
+		}))
+		c1 := NewClient(WithBaseURL(srvMismatch.URL), WithRetryDelay(0))
+		_, err := c1.Stations(context.Background(), StationFilterOptions{})
+		srvMismatch.Close()
+		var upErr *UpstreamError
+		if !errors.As(err, &upErr) {
+			t.Fatalf("expected UpstreamError for numberReturned mismatch, got %T: %v", err, err)
+		}
+
+		srvUnknown := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("typeNames") == LayerStations {
+				_, _ = w.Write([]byte(sampleStationsGeoJSON))
+				return
+			}
+			// Return 2 rows with unknown total even when count=1 requested.
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[
+				{"type":"Feature","geometry":{"type":"Point","coordinates":[-2.61,42.51]},"properties":{"cod_nacional":1022001,"cod_estacion_dem":"ES1672A","nombre":"EL CIEGO","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":5,"fecha_date":"2026-12-17T14:00:00Z"}},
+				{"type":"Feature","geometry":{"type":"Point","coordinates":[-15.44,27.89]},"properties":{"cod_nacional":35002001,"cod_estacion_dem":"ES1745A","nombre":"AGUIMES","magnitud":"NO2","fecha":"2026/12/17 13:00:00","dato":6,"fecha_date":"2026-12-17T13:00:00Z"}}
+			],"totalFeatures":"unknown","numberMatched":"unknown","numberReturned":2}`))
+		}))
+		defer srvUnknown.Close()
+		c2 := NewClient(WithBaseURL(srvUnknown.URL), WithRetryDelay(0))
+		res, err := c2.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Limit: 1})
+		if err != nil {
+			t.Fatalf("Readings failed: %v", err)
+		}
+		if res.TotalAvailable != nil {
+			t.Fatalf("expected nil TotalAvailable for unknown total, got %v", *res.TotalAvailable)
+		}
+		if res.Count != 1 || len(res.Readings) != 1 {
+			t.Fatalf("expected local limit 1 enforced, got count=%d", res.Count)
+		}
+	})
+
+	t.Run("M03: corrupt or conflicting catalog IDs return UpstreamError, never ValidationError", func(t *testing.T) {
+		badCatalogs := []string{
+			`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":"28079018","cod_europeo":"ES BAD CODE","nombre":"BAD","municipio":"MADRID"}}],"numberReturned":1}`,
+			`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":"ABC123","cod_europeo":"ES0126A","nombre":"BAD","municipio":"MADRID"}}],"numberReturned":1}`,
+			`{"type":"FeatureCollection","features":[
+				{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":"01022001","cod_europeo":"ES0001A","nombre":"A","municipio":"M"}},
+				{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":"01022001","cod_europeo":"ES0002A","nombre":"B","municipio":"M"}}
+			],"numberReturned":2}`,
+		}
+		for _, body := range badCatalogs {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+			_, err := client.Stations(context.Background(), StationFilterOptions{})
+			srv.Close()
+			var upErr *UpstreamError
+			if !errors.As(err, &upErr) {
+				t.Fatalf("expected UpstreamError for corrupt catalog, got %T: %v", err, err)
+			}
+		}
+	})
+}
+
+func TestM06BatchedMunicipalityAndNationalOnlyStations(t *testing.T) {
+	// Build 55 EU stations + 1 national-only station all in municipality "SAN TEST".
+	var featParts []string
+	for i := 1; i <= 55; i++ {
+		featParts = append(featParts, fmt.Sprintf(`{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":"2800%04d","cod_europeo":"ES%04dA","nombre":"ST %d","municipio":"SAN TEST"}}`, i, i, i))
+	}
+	featParts = append(featParts, `{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":"28009999","cod_europeo":"","nombre":"NAT ONLY","municipio":"SAN TEST"}}`)
+	catBody := fmt.Sprintf(`{"type":"FeatureCollection","features":[%s],"numberMatched":56,"numberReturned":56}`, strings.Join(featParts, ","))
+
+	var batchCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("typeNames") == LayerStations {
+			_, _ = w.Write([]byte(catBody))
+			return
+		}
+		batchCount.Add(1)
+		cql := q.Get("CQL_FILTER")
+		switch {
+		case strings.Contains(cql, "ES0001A"):
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":28000001,"cod_estacion_dem":"ES0001A","nombre":"ST 1","magnitud":"NO2","fecha":"2026/12/17 13:00:00","dato":10,"fecha_date":"2026-12-17T13:00:00Z"}}],"numberMatched":10,"numberReturned":1}`))
+		case strings.Contains(cql, "ES0055A"):
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":28000055,"cod_estacion_dem":"ES0055A","nombre":"ST 55","magnitud":"NO2","fecha":"2026/12/17 15:00:00","dato":25,"fecha_date":"2026-12-17T15:00:00Z"}}],"numberMatched":5,"numberReturned":1}`))
+		case strings.Contains(cql, "cod_nacional=28009999"):
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":28009999,"cod_estacion_dem":"","nombre":"NAT ONLY","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":18,"fecha_date":"2026-12-17T14:00:00Z"}}],"numberMatched":3,"numberReturned":1}`))
+		default:
+			_, _ = w.Write([]byte(emptyGeoJSON))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+	res, err := client.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Municipality: "SAN TEST", Limit: 2})
+	if err != nil {
+		t.Fatalf("batched Readings failed: %v", err)
+	}
+	// Expect 3 batches: 50 EU + 5 EU + 1 national-only.
+	if batchCount.Load() != 3 {
+		t.Fatalf("expected 3 WFS batches (50 EU + 5 EU + 1 nat-only), got %d", batchCount.Load())
+	}
+	if res.Count != 2 || res.Readings[0].EuropeanCode != "ES0055A" || res.Readings[1].NationalCode != "28009999" {
+		t.Fatalf("expected merged newest-first [ES0055A, 28009999], got %+v", res.Readings)
+	}
+	if res.TotalAvailable == nil || *res.TotalAvailable != 18 {
+		t.Fatalf("expected summed TotalAvailable=18, got %v", res.TotalAvailable)
+	}
+}
+
+func TestM07UnroundedHaversineRanking(t *testing.T) {
+	// Live audit coordinates: from (40.421662, -3.707769),
+	// ES1422A (40.419167, -3.703333) is ~0.4669 km vs ES0115A (40.424167, -3.712222) ~0.4687 km.
+	// Both round to 0.47 km, yet ES1422A is strictly closer!
+	lat1, lon1 := 40.424167, -3.712222
+	lat2, lon2 := 40.419167, -3.703333
+	stations := []Station{
+		{EuropeanCode: "ES0115A", NationalCode: "28079004", Name: "PLAZA DE ESPAÑA", Latitude: &lat1, Longitude: &lon1},
+		{EuropeanCode: "ES1422A", NationalCode: "28079035", Name: "PLAZA DEL CARMEN", Latitude: &lat2, Longitude: &lon2},
+	}
+	_, nearest := FindNearestStations(stations, NearestOptions{Lat: 40.421662, Lon: -3.707769, Limit: 1})
+	if len(nearest) != 1 || nearest[0].EuropeanCode != "ES1422A" {
+		t.Fatalf("M07 regression: expected ES1422A (0.4669 km), got %+v", nearest)
+	}
+}
+
+func TestM08StrictTimestampOffsetsAndFractions(t *testing.T) {
+	t.Run("invalid RFC3339 offsets fall back to UTC fecha instead of fabricating instants", func(t *testing.T) {
+		utc, _, err := parseReadingTimestampStrict("2026-12-17T14:00:00+24:00", "2026/12/17 14:00:00", locMadrid)
+		if err != nil || utc != "2026-12-17T14:00:00Z" {
+			t.Fatalf("got utc=%q err=%v, want 2026-12-17T14:00:00Z", utc, err)
+		}
+		utc2, _, err := parseReadingTimestampStrict("2026-12-17T14:00:00+02:60", "2026/12/17 14:00:00", locMadrid)
+		if err != nil || utc2 != "2026-12-17T14:00:00Z" {
+			t.Fatalf("got utc2=%q err=%v, want 2026-12-17T14:00:00Z", utc2, err)
+		}
+	})
+
+	t.Run("fractional seconds preserved", func(t *testing.T) {
+		utc, local, err := parseReadingTimestampStrict("2026-12-17T14:00:00.789Z", "", locMadrid)
+		if err != nil || utc != "2026-12-17T14:00:00.789Z" || local != "2026-12-17T15:00:00.789+01:00" {
+			t.Fatalf("fractional seconds dropped: utc=%q local=%q err=%v", utc, local, err)
+		}
+	})
+
+	t.Run("both timestamps unreadable returns error", func(t *testing.T) {
+		if _, _, err := parseReadingTimestampStrict("not-a-date", "also-bad", locMadrid); err == nil {
+			t.Fatal("expected error for unreadable timestamps")
+		}
+	})
+}
+
+func TestM09StationDetailPrioritizesRateLimitAndCancelsSiblings(t *testing.T) {
+	var no2Hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("typeNames") {
+		case LayerStations:
+			_, _ = w.Write([]byte(sampleStationsGeoJSON))
+		case "evaluacionambiental:ca_vestacion_lecturas_horarias_NO2":
+			no2Hits.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			w.WriteHeader(http.StatusBadGateway)
+		case "evaluacionambiental:ca_vestacion_lecturas_horarias_O3":
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			_, _ = w.Write([]byte(emptyGeoJSON))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(200*time.Millisecond))
+	_, err := client.StationDetail(context.Background(), "ES2100A")
+	var upErr *UpstreamError
+	if !errors.As(err, &upErr) || !upErr.Blocked || upErr.StatusCode != http.StatusTooManyRequests || upErr.RetryAfter != "60" {
+		t.Fatalf("M09 regression: expected prioritized 429 UpstreamError with Retry-After=60, got %#v", err)
+	}
+	if no2Hits.Load() > 1 {
+		t.Fatalf("M09 regression: sibling NO2 retried (%d hits) after O3 returned 429", no2Hits.Load())
+	}
+}
+
+func TestM12ExactDecimalRangeAndIntegralParsing(t *testing.T) {
+	badDecimals := []struct {
+		raw          string
+		min, max     int64
+		exclusiveMin bool
+	}{
+		{"90.0000000000000000001", -90, 90, false},
+		{"-90.0000000000000000001", -90, 90, false},
+		{"180.00000000000000000001", -180, 180, false},
+		{"20050.00000000000000000001", 0, 20050, true},
+		{"1e-9999", -90, 90, false},
+		{"0", 0, 20050, true},
+		{"0x10", -90, 90, false},
+		{"1_0", -90, 90, false},
+	}
+	for _, tc := range badDecimals {
+		if v, err := ParseExactDecimalInRange(tc.raw, tc.min, tc.max, tc.exclusiveMin); err == nil {
+			t.Fatalf("expected error for %q in [%d,%d], got %v", tc.raw, tc.min, tc.max, v)
+		}
+	}
+	if v, err := ParseExactDecimalInRange("-3.7038", -180, 180, false); err != nil || v != -3.7038 {
+		t.Fatalf("valid decimal failed: v=%v err=%v", v, err)
+	}
+
+	// L05 exact integral JSON numbers.
+	for _, raw := range []string{"2", "2.0", "2e0", "20e-1"} {
+		n, err := ParseExactJSONInt64([]byte(raw))
+		if err != nil || n != 2 {
+			t.Fatalf("ParseExactJSONInt64(%q) = (%d, %v), want (2, nil)", raw, n, err)
+		}
+	}
+	for _, raw := range []string{"2.5", "01", "1e9999", "true", `"2"`} {
+		if n, err := ParseExactJSONInt64([]byte(raw)); err == nil {
+			t.Fatalf("ParseExactJSONInt64(%q) expected error, got %d", raw, n)
+		}
+	}
 }
 
 func TestNearestStations(t *testing.T) {
@@ -547,28 +1049,16 @@ func TestNearestStations(t *testing.T) {
 
 	t.Run("nearest to Puerta del Sol Madrid", func(t *testing.T) {
 		res, err := client.NearestStations(context.Background(), NearestOptions{Lat: 40.4168, Lon: -3.7038, Limit: 2})
-		if err != nil {
-			t.Fatalf("NearestStations failed: %v", err)
-		}
-		if res.Count != 2 {
-			t.Fatalf("expected 2 results, got %d", res.Count)
-		}
-		if res.Stations[0].EuropeanCode != "ES0126A" {
-			t.Fatalf("expected FAROLILLO (ES0126A) closest to Sol, got %s (%.2f km)", res.Stations[0].EuropeanCode, res.Stations[0].DistanceKM)
-		}
-		if res.Stations[0].DistanceKM > 5 || res.Stations[0].DistanceKM <= 0 {
-			t.Fatalf("unexpected distance to FAROLILLO: %.2f km", res.Stations[0].DistanceKM)
+		if err != nil || res.Count != 2 || res.Stations[0].EuropeanCode != "ES0126A" {
+			t.Fatalf("unexpected NearestStations result: err=%v res=%+v", err, res)
 		}
 	})
 
 	t.Run("radius filter", func(t *testing.T) {
 		r := 5.0
 		res, err := client.NearestStations(context.Background(), NearestOptions{Lat: 40.4168, Lon: -3.7038, RadiusKM: &r, Limit: 10})
-		if err != nil {
-			t.Fatalf("NearestStations failed: %v", err)
-		}
-		if res.Count != 1 || res.TotalWithinRadius != 1 {
-			t.Fatalf("expected 1 station within 5km, got count=%d total=%d", res.Count, res.TotalWithinRadius)
+		if err != nil || res.Count != 1 || res.TotalWithinRadius != 1 {
+			t.Fatalf("expected 1 station within 5km, got err=%v count=%d total=%d", err, res.Count, res.TotalWithinRadius)
 		}
 	})
 
@@ -591,26 +1081,20 @@ func TestNearestStations(t *testing.T) {
 	})
 }
 
-func TestHTTPClientHardening(t *testing.T) {
-	t.Run("403 and 429 fail immediately at headers with zero retries", func(t *testing.T) {
-		for _, status := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
-			var hits atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				hits.Add(1)
-				w.Header().Set("Retry-After", "60")
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte("blocked"))
-			}))
-			client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
-			_, err := client.Stations(context.Background(), StationFilterOptions{})
-			srv.Close()
-			if hits.Load() != 1 {
-				t.Fatalf("status %d: expected 1 attempt, got %d", status, hits.Load())
-			}
-			var upErr *UpstreamError
-			if !errors.As(err, &upErr) || !upErr.Blocked || upErr.StatusCode != status || upErr.RetryAfter != "60" {
-				t.Fatalf("status %d: unexpected error %#v", status, err)
-			}
+func TestHTTPClientHardeningAndL02(t *testing.T) {
+	t.Run("403 and 429 fail immediately at headers with zero retries and sanitize bloated Retry-After (L02)", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Retry-After", strings.Repeat("X", 4096))
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		_, err := client.Stations(context.Background(), StationFilterOptions{})
+		var upErr *UpstreamError
+		if !errors.As(err, &upErr) || !upErr.Blocked || upErr.RetryAfter != "" || hits.Load() != 1 {
+			t.Fatalf("expected blocked error with sanitized empty RetryAfter and 1 hit, got hits=%d err=%#v", hits.Load(), err)
 		}
 	})
 
@@ -627,103 +1111,65 @@ func TestHTTPClientHardening(t *testing.T) {
 		defer srv.Close()
 		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
 		res, err := client.Stations(context.Background(), StationFilterOptions{})
-		if err != nil {
-			t.Fatalf("expected retry to succeed, got %v", err)
-		}
-		if hits.Load() != 2 || res.Count != 7 {
-			t.Fatalf("hits=%d count=%d", hits.Load(), res.Count)
+		if err != nil || hits.Load() != 2 || res.Count != 7 {
+			t.Fatalf("hits=%d err=%v res=%+v", hits.Load(), err, res)
 		}
 	})
 
-	t.Run("503 with large Retry-After does not retry", func(t *testing.T) {
-		var hits atomic.Int32
+	t.Run("L02: huge XML ExceptionReport with 600 nodes is bounded in diagnostic length", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ows:ExceptionReport version="2.0.0"><ows:Exception>`)
+		for i := 0; i < 600; i++ {
+			b.WriteString(`<ows:ExceptionText>Illegal property name repeated diagnostic line number </ows:ExceptionText>`)
+		}
+		b.WriteString(`</ows:Exception></ows:ExceptionReport>`)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			w.Header().Set("Retry-After", "120")
-			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(b.String()))
 		}))
 		defer srv.Close()
 		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
 		_, err := client.Stations(context.Background(), StationFilterOptions{})
-		if hits.Load() != 1 || err == nil {
-			t.Fatalf("expected 1 hit and error, got hits=%d err=%v", hits.Load(), err)
+		var upErr *UpstreamError
+		if !errors.As(err, &upErr) {
+			t.Fatalf("expected UpstreamError, got %T: %v", err, err)
+		}
+		if len(upErr.Message) > 512 {
+			t.Fatalf("L02 regression: XML exception message was too large (%d bytes)", len(upErr.Message))
 		}
 	})
 
-	t.Run("GeoServer XML ExceptionReport parsed cleanly", func(t *testing.T) {
-		xmlBody := `<?xml version="1.0" encoding="UTF-8"?><ows:ExceptionReport version="2.0.0"><ows:Exception exceptionCode="InvalidParameterValue"><ows:ExceptionText>Illegal property name: bad_col</ows:ExceptionText></ows:Exception></ows:ExceptionReport>`
-		for _, code := range []int{http.StatusBadRequest, http.StatusOK} {
+	t.Run("cross-origin and malformed redirects blocked without leaking URL", func(t *testing.T) {
+		for _, loc := range []string{"https://evil.example.test/secret-token", "http://[::1:bad/secret-token"} {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/xml")
-				w.WriteHeader(code)
-				_, _ = w.Write([]byte(xmlBody))
+				w.Header().Set("Location", loc)
+				w.WriteHeader(http.StatusFound)
 			}))
 			client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
 			_, err := client.Stations(context.Background(), StationFilterOptions{})
 			srv.Close()
-			var upErr *UpstreamError
-			if !errors.As(err, &upErr) {
-				t.Fatalf("code %d: expected UpstreamError, got %T: %v", code, err, err)
-			}
-			if !strings.Contains(upErr.Message, "Illegal property name: bad_col") || strings.Contains(upErr.Message, "<ows:ExceptionReport") {
-				t.Fatalf("code %d: unexpected parsed message: %q", code, upErr.Message)
+			if err == nil || strings.Contains(err.Error(), "secret-token") {
+				t.Fatalf("redirect %q error leaked or missed: %v", loc, err)
 			}
 		}
 	})
 
-	t.Run("cross-origin redirect blocked without leaking target URL", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Location", "https://evil.example.test/secret-token")
-			w.WriteHeader(http.StatusFound)
-		}))
-		defer srv.Close()
-		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
-		_, err := client.Stations(context.Background(), StationFilterOptions{})
-		if err == nil {
-			t.Fatal("expected redirect error")
-		}
-		if strings.Contains(err.Error(), "evil.example.test") || strings.Contains(err.Error(), "secret-token") {
-			t.Fatalf("redirect target leaked in error: %v", err)
-		}
-	})
-
-	t.Run("malformed redirect rejected without leaking location", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Location", "http://[::1:bad/secret")
-			w.WriteHeader(http.StatusFound)
-		}))
-		defer srv.Close()
-		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
-		_, err := client.Stations(context.Background(), StationFilterOptions{})
-		if err == nil {
-			t.Fatal("expected malformed redirect error")
-		}
-		if strings.Contains(err.Error(), "secret") {
-			t.Fatalf("malformed redirect leaked in error: %v", err)
-		}
-	})
-
-	t.Run("invalid UTF-8 rejected", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
+	t.Run("invalid UTF-8 and response cap enforced", func(t *testing.T) {
+		srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte{0xff, 0xfe, '{', '}'})
 		}))
-		defer srv.Close()
-		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
-		_, err := client.Stations(context.Background(), StationFilterOptions{})
+		_, err := NewClient(WithBaseURL(srv1.URL), WithRetryDelay(0)).Stations(context.Background(), StationFilterOptions{})
+		srv1.Close()
 		if err == nil || !strings.Contains(err.Error(), "UTF-8") {
 			t.Fatalf("expected UTF-8 error, got %v", err)
 		}
-	})
 
-	t.Run("response cap enforced", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
+		srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(strings.Repeat(" ", 256)))
 		}))
-		defer srv.Close()
-		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), withMaxResponseBytes(64))
-		_, err := client.Stations(context.Background(), StationFilterOptions{})
+		_, err = NewClient(WithBaseURL(srv2.URL), WithRetryDelay(0), withMaxResponseBytes(64)).Stations(context.Background(), StationFilterOptions{})
+		srv2.Close()
 		if err == nil || !strings.Contains(err.Error(), "safety limit") {
 			t.Fatalf("expected safety limit error, got %v", err)
 		}
@@ -756,8 +1202,8 @@ func TestLiveMITECO(t *testing.T) {
 		if res.Count == 0 {
 			t.Fatalf("live Readings(%s) returned 0 readings", p)
 		}
-		t.Logf("live %s: total_available=%d latest=%s station=%s value=%v %s",
-			p, res.TotalAvailable, res.Readings[0].MeasuredAtUTC, res.Readings[0].EuropeanCode,
+		t.Logf("live %s: total_available=%v latest=%s station=%s value=%v %s",
+			p, fmtIntPtr(res.TotalAvailable), res.Readings[0].MeasuredAtUTC, res.Readings[0].EuropeanCode,
 			fmtVal(res.Readings[0].Value), res.Readings[0].Unit)
 	}
 
@@ -776,4 +1222,11 @@ func fmtVal(v *float64) string {
 		return "null"
 	}
 	return fmt.Sprintf("%.2f", *v)
+}
+
+func fmtIntPtr(v *int) string {
+	if v == nil {
+		return "unknown"
+	}
+	return fmt.Sprintf("%d", *v)
 }

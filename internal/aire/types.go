@@ -6,11 +6,12 @@ import (
 )
 
 const (
-	sourceMITECO      = "MITECO GeoServer WFS 2.0.0 (gis.miteco.gob.es/geoserver/evaluacionambiental/ows)"
-	stationsMetadata  = "Station catalog from MITECO WFS layer evaluacionambiental:ca_red_estaciones (WGS84 / EPSG:4326); province, CCAA, and IANA timezone are derived from the 2-digit INE province prefix of cod_nacional."
-	readingsMetadata  = "Hourly readings from MITECO WFS layers evaluacionambiental:ca_vestacion_lecturas_horarias_* sorted newest first; wfs_legend and wfs_situation_code are raw upstream WFS fields and do not fabricate official ICA index bands."
-	nearestMetadata   = "Great-circle distance (Haversine, WGS84 mean radius 6371.0088 km) computed over MITECO WFS station coordinates (EPSG:4326)."
-	pollutantsWFSNote = "Hourly pollutant layers published by MITECO GeoServer WFS 2.0.0."
+	sourceMITECO          = "MITECO GeoServer WFS 2.0.0 (gis.miteco.gob.es/geoserver/evaluacionambiental/ows)"
+	stationsMetadata      = "Station catalog from MITECO WFS layer evaluacionambiental:ca_red_estaciones (WGS84 / EPSG:4326 shape geometry); province, CCAA, and IANA timezone are derived from the 2-digit INE province prefix of cod_nacional."
+	stationDetailMetadata = "Latest available hourly reading per pollutant (ordered NO2, O3, PM10, PM2.5, SO2; timestamps may vary by pollutant); station coordinates come from ca_red_estaciones shape geometry, reading coordinates come from each reading's shape geometry (or latitud_g/longitud_g fallback), and wfs_legend/wfs_situation_code are raw upstream WFS fields without fabricated ICA index bands."
+	readingsMetadata      = "Hourly readings from MITECO WFS layers evaluacionambiental:ca_vestacion_lecturas_horarias_* sorted newest first; reading coordinates come from each reading's shape geometry (or latitud_g/longitud_g fallback), and wfs_legend/wfs_situation_code are raw upstream WFS fields without fabricated ICA index bands."
+	nearestMetadata       = "Great-circle distance (Haversine, WGS84 mean radius 6371.0088 km) ranked on full precision over MITECO ca_red_estaciones WGS84 shape coordinates (EPSG:4326) and rounded to 2 decimals for display; stations without valid geometry are excluded."
+	pollutantsWFSNote     = "Hourly pollutant layers published by MITECO GeoServer WFS 2.0.0."
 )
 
 // ValidationError indicates invalid caller input (CLI exit 2 / MCP -32602).
@@ -45,7 +46,7 @@ type AmbiguousMatchError struct {
 }
 
 func (e *AmbiguousMatchError) Error() string {
-	return fmt.Sprintf("station query %q is ambiguous (%d matches); use a European code (e.g. ES2100A) or 8-digit national code", e.Query, e.TotalMatches)
+	return fmt.Sprintf("station query %q is ambiguous (%d matches); use --municipio or an exact European code (e.g. ES2100A) / 8-digit national code", e.Query, e.TotalMatches)
 }
 
 // UpstreamError indicates a network, HTTP, XML ExceptionReport, or schema failure from MITECO WFS (CLI exit 1).
@@ -86,16 +87,16 @@ type PollutantsResult struct {
 
 // Station represents a normalized MITECO national air quality monitoring station.
 type Station struct {
-	EuropeanCode string  `json:"european_code"`
-	NationalCode string  `json:"national_code"`
-	Name         string  `json:"name"`
-	Municipality string  `json:"municipality,omitempty"`
-	ProvinceCode string  `json:"province_code,omitempty"`
-	Province     string  `json:"province,omitempty"`
-	CCAA         string  `json:"ccaa,omitempty"`
-	Latitude     float64 `json:"latitude"`
-	Longitude    float64 `json:"longitude"`
-	Timezone     string  `json:"timezone"`
+	EuropeanCode string   `json:"european_code"`
+	NationalCode string   `json:"national_code"`
+	Name         string   `json:"name"`
+	Municipality string   `json:"municipality,omitempty"`
+	ProvinceCode string   `json:"province_code,omitempty"`
+	Province     string   `json:"province,omitempty"`
+	CCAA         string   `json:"ccaa,omitempty"`
+	Latitude     *float64 `json:"latitude,omitempty"`
+	Longitude    *float64 `json:"longitude,omitempty"`
+	Timezone     string   `json:"timezone"`
 }
 
 // StationFilterOptions configures filtering over the MITECO station catalog.
@@ -120,33 +121,37 @@ type StationListResult struct {
 type StationDetailResult struct {
 	Station             Station   `json:"station"`
 	RetrievedAt         string    `json:"retrieved_at"`
+	CatalogRetrievedAt  string    `json:"catalog_retrieved_at,omitempty"`
 	PollutantsAvailable []string  `json:"pollutants_available"`
 	LatestReadings      []Reading `json:"latest_readings"`
+	Warnings            []string  `json:"warnings,omitempty"`
 	MetadataNote        string    `json:"metadata_note"`
 	Source              string    `json:"source"`
 }
 
 // Reading represents one normalized hourly measurement from MITECO GeoServer WFS.
 type Reading struct {
-	Pollutant        string   `json:"pollutant"`
-	PollutantLabel   string   `json:"pollutant_label"`
-	EuropeanCode     string   `json:"european_code"`
-	NationalCode     string   `json:"national_code,omitempty"`
-	StationName      string   `json:"station_name"`
-	Municipality     string   `json:"municipality,omitempty"`
-	Province         string   `json:"province,omitempty"`
-	CCAA             string   `json:"ccaa,omitempty"`
-	SamplingPoint    string   `json:"sampling_point,omitempty"`
-	Value            *float64 `json:"value"`
-	Unit             string   `json:"unit"`
-	MeasuredAtUTC    string   `json:"measured_at_utc"`
-	MeasuredAtLocal  string   `json:"measured_at_local"`
-	Timezone         string   `json:"timezone"`
-	RawFecha         string   `json:"raw_fecha,omitempty"`
-	WFSLegend        string   `json:"wfs_legend,omitempty"`
-	WFSSituationCode *int     `json:"wfs_situation_code,omitempty"`
-	Latitude         *float64 `json:"latitude,omitempty"`
-	Longitude        *float64 `json:"longitude,omitempty"`
+	Pollutant          string   `json:"pollutant"`
+	PollutantLabel     string   `json:"pollutant_label"`
+	EuropeanCode       string   `json:"european_code"`
+	NationalCode       string   `json:"national_code,omitempty"`
+	StationName        string   `json:"station_name"`
+	Municipality       string   `json:"municipality,omitempty"`
+	Province           string   `json:"province,omitempty"`
+	CCAA               string   `json:"ccaa,omitempty"`
+	SamplingPoint      string   `json:"sampling_point,omitempty"`
+	Value              *float64 `json:"value"`
+	Unit               string   `json:"unit"`
+	MeasuredAtUTC      string   `json:"measured_at_utc"`
+	MeasuredAtLocal    string   `json:"measured_at_local"`
+	Timezone           string   `json:"timezone"`
+	RawFecha           string   `json:"raw_fecha,omitempty"`
+	WFSLegend          string   `json:"wfs_legend,omitempty"`
+	WFSSituationCode   *int     `json:"wfs_situation_code,omitempty"`
+	Latitude           *float64 `json:"latitude,omitempty"`
+	Longitude          *float64 `json:"longitude,omitempty"`
+	AttributeLatitude  *float64 `json:"attribute_latitude,omitempty"`
+	AttributeLongitude *float64 `json:"attribute_longitude,omitempty"`
 }
 
 // ReadingsOptions configures an hourly readings query.
@@ -159,16 +164,17 @@ type ReadingsOptions struct {
 
 // ReadingsResult is the response payload for hourly pollutant readings.
 type ReadingsResult struct {
-	Pollutant      PollutantInfo `json:"pollutant"`
-	Station        *Station      `json:"station,omitempty"`
-	Municipality   string        `json:"municipality,omitempty"`
-	RetrievedAt    string        `json:"retrieved_at"`
-	TotalAvailable int           `json:"total_available"`
-	Count          int           `json:"count"`
-	Readings       []Reading     `json:"readings"`
-	Warnings       []string      `json:"warnings,omitempty"`
-	MetadataNote   string        `json:"metadata_note"`
-	Source         string        `json:"source"`
+	Pollutant          PollutantInfo `json:"pollutant"`
+	Station            *Station      `json:"station,omitempty"`
+	Municipality       string        `json:"municipality,omitempty"`
+	RetrievedAt        string        `json:"retrieved_at"`
+	CatalogRetrievedAt string        `json:"catalog_retrieved_at,omitempty"`
+	TotalAvailable     *int          `json:"total_available,omitempty"`
+	Count              int           `json:"count"`
+	Readings           []Reading     `json:"readings"`
+	Warnings           []string      `json:"warnings,omitempty"`
+	MetadataNote       string        `json:"metadata_note"`
+	Source             string        `json:"source"`
 }
 
 // NearestOptions configures nearest-station lookup by WGS84 coordinates.
@@ -201,23 +207,23 @@ type NearestStationsResult struct {
 // Raw GeoJSON FeatureCollection structures returned by MITECO GeoServer WFS 2.0.0.
 type rawFeatureCollection struct {
 	Type           string          `json:"type"`
-	Features       []rawFeature    `json:"features"`
+	Features       json.RawMessage `json:"features"`
 	TotalFeatures  json.RawMessage `json:"totalFeatures"`
 	NumberMatched  json.RawMessage `json:"numberMatched"`
-	NumberReturned int             `json:"numberReturned"`
+	NumberReturned json.RawMessage `json:"numberReturned"`
 	TimeStamp      string          `json:"timeStamp"`
 }
 
 type rawFeature struct {
 	Type       string          `json:"type"`
 	ID         string          `json:"id"`
-	Geometry   *rawGeometry    `json:"geometry"`
+	Geometry   json.RawMessage `json:"geometry"`
 	Properties json.RawMessage `json:"properties"`
 }
 
 type rawGeometry struct {
-	Type        string    `json:"type"`
-	Coordinates []float64 `json:"coordinates"`
+	Type        string            `json:"type"`
+	Coordinates []json.RawMessage `json:"coordinates"`
 }
 
 type rawStationProps struct {
@@ -231,13 +237,13 @@ type rawStationProps struct {
 type rawReadingProps struct {
 	CodNacional     json.RawMessage `json:"cod_nacional"`
 	CodEstacionDem  string          `json:"cod_estacion_dem"`
-	LatitudG        *float64        `json:"latitud_g"`
-	LongitudG       *float64        `json:"longitud_g"`
+	LatitudG        json.RawMessage `json:"latitud_g"`
+	LongitudG       json.RawMessage `json:"longitud_g"`
 	Nombre          string          `json:"nombre"`
 	Magnitud        string          `json:"magnitud"`
 	PuntoMuestreo   string          `json:"punto_muestreo"`
 	Fecha           string          `json:"fecha"`
-	Dato            *float64        `json:"dato"`
+	Dato            json.RawMessage `json:"dato"`
 	Situacion       *int            `json:"situacion"`
 	Leyenda         string          `json:"leyenda"`
 	FechaDate       string          `json:"fecha_date"`

@@ -24,6 +24,81 @@ type App struct {
 	RunMCP  func(ctx context.Context, client *aire.Client, in io.Reader, out io.Writer) error
 }
 
+// nonEmptyStringFlag rejects empty or whitespace-only values on EVERY occurrence (L03).
+type nonEmptyStringFlag struct {
+	name string
+	val  string
+	set  bool
+}
+
+func (f *nonEmptyStringFlag) String() string { return f.val }
+
+func (f *nonEmptyStringFlag) Set(s string) error {
+	if strings.TrimSpace(s) == "" {
+		return fmt.Errorf("--%s must not be empty", f.name)
+	}
+	f.val = s
+	f.set = true
+	return nil
+}
+
+// strictBase10IntFlag parses strictly base-10 non-negative integers without octal/hex/underscore prefixes (L11).
+type strictBase10IntFlag struct {
+	name string
+	val  int
+	min  int
+	max  int
+}
+
+func (f *strictBase10IntFlag) String() string { return strconv.Itoa(f.val) }
+
+func (f *strictBase10IntFlag) Set(s string) error {
+	if len(s) == 0 || (len(s) > 1 && s[0] == '0') {
+		return fmt.Errorf("--%s must be a base-10 integer between %d and %d", f.name, f.min, f.max)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return fmt.Errorf("--%s must be a base-10 integer between %d and %d", f.name, f.min, f.max)
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < int64(f.min) || n > int64(f.max) {
+		return fmt.Errorf("--%s must be between %d and %d", f.name, f.min, f.max)
+	}
+	f.val = int(n)
+	return nil
+}
+
+// exactDecimalFlag validates decimal tokens against exact bounds BEFORE float64 conversion (M12).
+type exactDecimalFlag struct {
+	name         string
+	minInt       int64
+	maxInt       int64
+	exclusiveMin bool
+	val          float64
+	set          bool
+}
+
+func (f *exactDecimalFlag) String() string {
+	if !f.set {
+		return ""
+	}
+	return strconv.FormatFloat(f.val, 'f', -1, 64)
+}
+
+func (f *exactDecimalFlag) Set(s string) error {
+	v, err := aire.ParseExactDecimalInRange(s, f.minInt, f.maxInt, f.exclusiveMin)
+	if err != nil {
+		if f.exclusiveMin {
+			return fmt.Errorf("--%s must be a decimal number greater than %d and at most %d (%v)", f.name, f.minInt, f.maxInt, err)
+		}
+		return fmt.Errorf("--%s must be a decimal number between %d and %d (%v)", f.name, f.minInt, f.maxInt, err)
+	}
+	f.val = v
+	f.set = true
+	return nil
+}
+
 // Run executes the CLI command and returns a stable exit code (0/1/2/3).
 func (a *App) Run(ctx context.Context, args []string) int {
 	if a.Client == nil {
@@ -161,18 +236,18 @@ func (a *App) runMCP(ctx context.Context, args []string) int {
 func (a *App) runStations(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("stations")
+	search := &nonEmptyStringFlag{name: "search"}
+	municipio := &nonEmptyStringFlag{name: "municipio"}
+	ccaa := &nonEmptyStringFlag{name: "ccaa"}
+	limit := &strictBase10IntFlag{name: "limit", val: 50, min: 0, max: 5000}
 	var (
-		search    string
-		municipio string
-		ccaa      string
-		limit     int
-		human     bool
-		timeout   time.Duration
+		human   bool
+		timeout time.Duration
 	)
-	fs.StringVar(&search, "search", "", "accent-insensitive filter by code, name, municipality, province, or CCAA")
-	fs.StringVar(&municipio, "municipio", "", "filter by municipality name")
-	fs.StringVar(&ccaa, "ccaa", "", "filter by Autonomous Community (CCAA)")
-	fs.IntVar(&limit, "limit", 50, "maximum stations to return (0 for all)")
+	fs.Var(search, "search", "accent-insensitive filter by code, name, municipality, province, or CCAA")
+	fs.Var(municipio, "municipio", "filter by municipality name")
+	fs.Var(ccaa, "ccaa", "filter by Autonomous Community (CCAA)")
+	fs.Var(limit, "limit", "maximum stations to return (0 for all, base-10)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -192,17 +267,14 @@ func (a *App) runStations(ctx context.Context, args []string) int {
 	if timeout <= 0 {
 		return writeError(a.Stderr, human, &aire.ValidationError{Message: "--timeout must be greater than 0"})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"search": true, "municipio": true, "ccaa": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &aire.ValidationError{Message: fmt.Sprintf("stations does not accept positional arguments (got %q; use --search)", pos[0])})
 	}
 	opts := aire.StationFilterOptions{
-		Search:       search,
-		Municipality: municipio,
-		CCAA:         ccaa,
-		Limit:        limit,
+		Search:       search.val,
+		Municipality: municipio.val,
+		CCAA:         ccaa.val,
+		Limit:        limit.val,
 	}
 	if err := aire.ValidateStationFilterOptions(opts); err != nil {
 		return writeError(a.Stderr, human, err)
@@ -273,18 +345,18 @@ func (a *App) runStation(ctx context.Context, args []string) int {
 func (a *App) runReadings(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("readings")
+	pollutant := &nonEmptyStringFlag{name: "pollutant"}
+	station := &nonEmptyStringFlag{name: "station"}
+	municipio := &nonEmptyStringFlag{name: "municipio"}
+	limit := &strictBase10IntFlag{name: "limit", val: 20, min: 1, max: 500}
 	var (
-		pollutant string
-		station   string
-		municipio string
-		limit     int
-		human     bool
-		timeout   time.Duration
+		human   bool
+		timeout time.Duration
 	)
-	fs.StringVar(&pollutant, "pollutant", "", "pollutant code: NO2, O3, PM10, PM25 (or PM2.5), SO2")
-	fs.StringVar(&station, "station", "", "filter by station European code, national code, or name")
-	fs.StringVar(&municipio, "municipio", "", "filter by municipality name")
-	fs.IntVar(&limit, "limit", 20, "maximum readings to return (1-500)")
+	fs.Var(pollutant, "pollutant", "pollutant code: NO2, O3, PM10, PM25 (or PM2.5), SO2")
+	fs.Var(station, "station", "filter by station European code, national code, or name")
+	fs.Var(municipio, "municipio", "filter by municipality name")
+	fs.Var(limit, "limit", "maximum readings to return (1-500, base-10)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -307,20 +379,14 @@ func (a *App) runReadings(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &aire.ValidationError{Message: fmt.Sprintf("readings does not accept positional arguments (got %q)", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"pollutant": true, "station": true, "municipio": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
-	if strings.TrimSpace(pollutant) == "" {
+	if !pollutant.set {
 		return writeError(a.Stderr, human, &aire.ValidationError{Message: "--pollutant is required (NO2, O3, PM10, PM25, or SO2)"})
 	}
-	if limit <= 0 {
-		return writeError(a.Stderr, human, &aire.ValidationError{Message: "--limit must be between 1 and 500"})
-	}
 	opts := aire.ReadingsOptions{
-		Pollutant:    pollutant,
-		Station:      station,
-		Municipality: municipio,
-		Limit:        limit,
+		Pollutant:    pollutant.val,
+		Station:      station.val,
+		Municipality: municipio.val,
+		Limit:        limit.val,
 	}
 	if _, err := aire.ValidateReadingsOptions(opts); err != nil {
 		return writeError(a.Stderr, human, err)
@@ -347,18 +413,18 @@ func (a *App) runReadings(ctx context.Context, args []string) int {
 func (a *App) runNearest(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("nearest")
+	lat := &exactDecimalFlag{name: "lat", minInt: -90, maxInt: 90}
+	lon := &exactDecimalFlag{name: "lon", minInt: -180, maxInt: 180}
+	radiusKM := &exactDecimalFlag{name: "radius-km", minInt: 0, maxInt: 20050, exclusiveMin: true}
+	limit := &strictBase10IntFlag{name: "limit", val: 5, min: 1, max: 100}
 	var (
-		lat      float64
-		lon      float64
-		radiusKM float64
-		limit    int
-		human    bool
-		timeout  time.Duration
+		human   bool
+		timeout time.Duration
 	)
-	fs.Float64Var(&lat, "lat", 0, "WGS84 latitude in degrees (-90 to 90)")
-	fs.Float64Var(&lon, "lon", 0, "WGS84 longitude in degrees (-180 to 180)")
-	fs.Float64Var(&radiusKM, "radius-km", 0, "optional maximum search radius in km")
-	fs.IntVar(&limit, "limit", 5, "maximum stations to return (1-100)")
+	fs.Var(lat, "lat", "WGS84 latitude in degrees (-90 to 90)")
+	fs.Var(lon, "lon", "WGS84 longitude in degrees (-180 to 180)")
+	fs.Var(radiusKM, "radius-km", "optional maximum search radius in km (> 0 and <= 20050)")
+	fs.Var(limit, "limit", "maximum stations to return (1-100, base-10)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -386,31 +452,16 @@ func (a *App) runNearest(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &aire.ValidationError{Message: fmt.Sprintf("nearest does not accept positional arguments (got %q)", pos[0])})
 	}
-
-	var hasLat, hasLon, hasRadius bool
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "lat":
-			hasLat = true
-		case "lon":
-			hasLon = true
-		case "radius-km":
-			hasRadius = true
-		}
-	})
-	if !hasLat || !hasLon {
+	if !lat.set || !lon.set {
 		return writeError(a.Stderr, human, &aire.ValidationError{Message: "--lat and --lon are required"})
 	}
-	if limit <= 0 {
-		return writeError(a.Stderr, human, &aire.ValidationError{Message: "--limit must be between 1 and 100"})
-	}
 	opts := aire.NearestOptions{
-		Lat:   lat,
-		Lon:   lon,
-		Limit: limit,
+		Lat:   lat.val,
+		Lon:   lon.val,
+		Limit: limit.val,
 	}
-	if hasRadius {
-		r := radiusKM
+	if radiusKM.set {
+		r := radiusKM.val
 		opts.RadiusKM = &r
 	}
 	if err := aire.ValidateNearestOptions(opts); err != nil {
@@ -439,19 +490,6 @@ func newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	return fs
-}
-
-func rejectExplicitEmptyFlags(fs *flag.FlagSet, names map[string]bool) error {
-	var foundErr error
-	fs.Visit(func(f *flag.Flag) {
-		if foundErr != nil {
-			return
-		}
-		if names[f.Name] && strings.TrimSpace(f.Value.String()) == "" {
-			foundErr = &aire.ValidationError{Message: fmt.Sprintf("--%s must not be empty", f.Name)}
-		}
-	})
-	return foundErr
 }
 
 // EffectiveHumanFlag mirrors Go's flag bool parsing (strconv.ParseBool, respecting "--")
@@ -555,7 +593,7 @@ Commands:
   help [command]                  Show general or per-command help
 
 Common flags:
-  --human                         Terminal-safe human output (default: JSON)
+  --human                         Terminal-safe human output (default: JSON for data/version commands)
   --timeout <duration>            Request timeout (default: 25s)
 
 Exit codes:
@@ -573,17 +611,18 @@ func commandHelpText(cmd string) (string, bool) {
 	case "stations":
 		return "Usage: calidad-aire stations [--search <text>] [--municipio <name>] [--ccaa <name>] [--limit 50] [--human] [--timeout 25s]\n" +
 			"List Spain's MITECO air quality stations from WFS layer evaluacionambiental:ca_red_estaciones (WGS84 / EPSG:4326).\n" +
-			"Use --limit 0 to return all matching stations.\n", true
+			"Use --limit 0 to return all matching stations (base-10 integer).\n", true
 	case "station":
 		return "Usage: calidad-aire station <code_or_name> [--human] [--timeout 25s]\n" +
-			"Resolve one station by European code (e.g. ES2100A), 8-digit national code, or name, and fetch its latest\n" +
-			"hourly readings across NO2, O3, PM10, PM2.5, and SO2.\n", true
+			"Resolve one station by European code (e.g. ES2100A), 8-digit national code, name, or unique municipality, and fetch\n" +
+			"its latest hourly readings across NO2, O3, PM10, PM2.5, and SO2.\n", true
 	case "readings":
 		return "Usage: calidad-aire readings --pollutant <NO2|O3|PM10|PM25|SO2> [--station <code_or_name> | --municipio <name>] [--limit 20] [--human] [--timeout 25s]\n" +
-			"Fetch latest hourly readings from MITECO GeoServer WFS sorted newest first. PM2.5 is accepted as an alias for PM25.\n", true
+			"Fetch latest hourly readings from MITECO GeoServer WFS sorted newest first. PM2.5 is accepted as an alias for PM25.\n" +
+			"Exact European or 8-digit national station codes absent from ca_red_estaciones fall back to a bounded direct WFS lookup.\n", true
 	case "nearest":
 		return "Usage: calidad-aire nearest --lat <lat> --lon <lon> [--radius-km <km>] [--limit 5] [--human] [--timeout 25s]\n" +
-			"Find the closest MITECO monitoring stations using Haversine great-circle distance over WGS84 coordinates.\n", true
+			"Find the closest MITECO monitoring stations using full-precision Haversine great-circle distance over WGS84 coordinates.\n", true
 	case "pollutants":
 		return "Usage: calidad-aire pollutants [--human]\n" +
 			"List the 5 supported MITECO GeoServer WFS hourly pollutant layers (NO2, O3, PM10, PM25, SO2).\n", true
@@ -593,6 +632,9 @@ func commandHelpText(cmd string) (string, bool) {
 	case "version":
 		return "Usage: calidad-aire version [--human]\n" +
 			"Print the CLI version.\n", true
+	case "help":
+		return "Usage: calidad-aire help [command]\n" +
+			"Show general usage or detailed help for one command (stations, station, readings, nearest, pollutants, mcp, version, help).\n", true
 	default:
 		return "", false
 	}

@@ -192,18 +192,18 @@ func serveStdio(ctx context.Context, client *aire.Client, version string, stdin 
 	var wg sync.WaitGroup
 	initialized := false
 
-	waitWorkers := func(drain time.Duration) {
+	waitWorkers := func(budget time.Duration) {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
 			close(done)
 		}()
-		if drain <= 0 {
+		if budget <= 0 {
 			sessionCancel()
 			<-done
 			return
 		}
-		timer := time.NewTimer(drain)
+		timer := time.NewTimer(budget)
 		defer timer.Stop()
 		select {
 		case <-done:
@@ -216,23 +216,62 @@ func serveStdio(ctx context.Context, client *aire.Client, version string, stdin 
 		}
 	}
 
+	// L09: Share a single finite deadline across both worker drain and queued stdout write drain on EOF,
+	// while keeping the rapid writeShutdownTimeout on SIGTERM / signal cancellation.
 	shutdown := func(drain time.Duration) error {
-		waitWorkers(drain)
+		if drain <= 0 {
+			waitWorkers(0)
+			close(outCh)
+			timer := time.NewTimer(opts.writeShutdownTimeout)
+			defer timer.Stop()
+			select {
+			case <-writerDone:
+			case <-timer.C:
+			}
+			return getWriteErr()
+		}
+
+		deadline := time.Now().Add(drain)
+		waitWorkers(time.Until(deadline))
 		close(outCh)
-		if drain > 0 && sessionCtx.Err() == nil {
+
+		if werr := getWriteErr(); werr != nil {
+			return werr
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
 			select {
 			case <-writerDone:
 				return getWriteErr()
-			case <-ctx.Done():
+			default:
+				sessionCancel()
+				if ctx.Err() != nil {
+					return getWriteErr()
+				}
+				return errors.New("timed out draining stdout on EOF")
 			}
 		}
-		timer := time.NewTimer(opts.writeShutdownTimeout)
+		timer := time.NewTimer(rem)
 		defer timer.Stop()
 		select {
 		case <-writerDone:
+			return getWriteErr()
+		case <-ctx.Done():
+			sessionCancel()
+			quick := time.NewTimer(opts.writeShutdownTimeout)
+			defer quick.Stop()
+			select {
+			case <-writerDone:
+			case <-quick.C:
+			}
+			return getWriteErr()
 		case <-timer.C:
+			sessionCancel()
+			if werr := getWriteErr(); werr != nil {
+				return werr
+			}
+			return errors.New("timed out draining stdout on EOF")
 		}
-		return getWriteErr()
 	}
 
 	for {
@@ -310,27 +349,6 @@ func serveStdio(ctx context.Context, client *aire.Client, version string, stdin 
 			continue
 		}
 
-		// Recursively validate non-params extension fields on the envelope so duplicate keys cannot be smuggled.
-		var extErr error
-		for k, v := range raw {
-			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
-				continue
-			}
-			if err := validateNoDuplicateKeysRecursive(v, 0); err != nil {
-				extErr = err
-				break
-			}
-		}
-		if extErr != nil {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
-			}
-			continue
-		}
-
 		var jrpc string
 		if rawJrpc, ok := raw["jsonrpc"]; !ok || json.Unmarshal(rawJrpc, &jrpc) != nil || jrpc != "2.0" {
 			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}); err != nil {
@@ -352,19 +370,57 @@ func serveStdio(ctx context.Context, client *aire.Client, version string, stdin 
 			continue
 		}
 
+		// L08: Classify unambiguous no-ID notifications BEFORE validating extension fields so
+		// invalid notification extensions (e.g. malformed notifications/cancelled) are silently
+		// discarded instead of generating an unsolicited -32600 reply.
 		idRaw, hasID := raw["id"]
 		if !hasID {
 			if method == "notifications/cancelled" {
-				if p, ok := raw["params"]; ok {
-					if key, ok := parseCancelledNotificationParams(p); ok {
-						inflightMu.Lock()
-						if entry, exists := inflight[key]; exists {
-							entry.clientCanceled.Store(true)
-							entry.cancel()
-						}
-						inflightMu.Unlock()
+				extValid := true
+				for k, v := range raw {
+					if k == "jsonrpc" || k == "method" || k == "params" {
+						continue
+					}
+					if err := validateNoDuplicateKeysRecursive(v, 0); err != nil {
+						extValid = false
+						break
 					}
 				}
+				if extValid {
+					if p, ok := raw["params"]; ok {
+						if err := validateNoDuplicateKeysRecursive(p, 0); err == nil {
+							if key, ok := parseCancelledNotificationParams(p); ok {
+								inflightMu.Lock()
+								if entry, exists := inflight[key]; exists {
+									entry.clientCanceled.Store(true)
+									entry.cancel()
+								}
+								inflightMu.Unlock()
+							}
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		// Recursively validate non-params extension fields on requests so duplicate keys cannot be smuggled.
+		var extErr error
+		for k, v := range raw {
+			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
+				continue
+			}
+			if err := validateNoDuplicateKeysRecursive(v, 0); err != nil {
+				extErr = err
+				break
+			}
+		}
+		if extErr != nil {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
 			}
 			continue
 		}
@@ -679,7 +735,7 @@ func canonicalRequestID(raw json.RawMessage) (string, bool) {
 		return "s:" + s, true
 	}
 	if (trimmed[0] >= '0' && trimmed[0] <= '9') || trimmed[0] == '-' {
-		n, err := aire.ParseExactJSONInt64(trimmed)
+		n, err := aire.ParsePlainJSONInt64(trimmed)
 		if err != nil {
 			return "", false
 		}
@@ -887,8 +943,60 @@ func validateToolsListParams(raw json.RawMessage) error {
 			if err := json.Unmarshal(tv, &s); err != nil {
 				return errors.New("cursor must be a string")
 			}
+			// L06: Reject non-empty pagination cursors because tools/list returns a single page.
+			if s != "" {
+				return errors.New("invalid cursor: pagination is not supported")
+			}
 		default:
 			return fmt.Errorf("unexpected parameter %q", k)
+		}
+	}
+	return nil
+}
+
+// validateClientCapabilities validates known MCP ClientCapabilities member types (L07)
+// while preserving unknown extension fields.
+func validateClientCapabilities(raw json.RawMessage) error {
+	trimmed := trimJSONWhitespace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("capabilities must be a JSON object")
+	}
+	if err := validateNoDuplicateKeysRecursive(trimmed, 0); err != nil {
+		return err
+	}
+	fields, err := parseObjectNoDuplicateKeys(trimmed)
+	if err != nil {
+		return err
+	}
+	for k, v := range fields {
+		tv := trimJSONWhitespace(v)
+		switch k {
+		case "roots":
+			if len(tv) == 0 || tv[0] != '{' {
+				return errors.New("capabilities.roots must be a JSON object")
+			}
+			rootFields, err := parseObjectNoDuplicateKeys(tv)
+			if err != nil {
+				return err
+			}
+			if lc, ok := rootFields["listChanged"]; ok {
+				tlc := trimJSONWhitespace(lc)
+				if !bytes.Equal(tlc, []byte("true")) && !bytes.Equal(tlc, []byte("false")) {
+					return errors.New("capabilities.roots.listChanged must be a boolean")
+				}
+			}
+		case "sampling":
+			if len(tv) == 0 || tv[0] != '{' {
+				return errors.New("capabilities.sampling must be a JSON object")
+			}
+		case "elicitation":
+			if len(tv) == 0 || tv[0] != '{' {
+				return errors.New("capabilities.elicitation must be a JSON object")
+			}
+		case "experimental":
+			if len(tv) == 0 || tv[0] != '{' {
+				return errors.New("capabilities.experimental must be a JSON object")
+			}
 		}
 	}
 	return nil
@@ -917,12 +1025,11 @@ func handleInitialize(id json.RawMessage, version string, rawParams json.RawMess
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: protocolVersion must be a non-empty string"}}, false
 	}
 	rawCaps, okCaps := fields["capabilities"]
-	trimmedCaps := trimJSONWhitespace(rawCaps)
-	if !okCaps || len(trimmedCaps) == 0 || trimmedCaps[0] != '{' {
+	if !okCaps {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: capabilities must be a JSON object"}}, false
 	}
-	if err := validateNoDuplicateKeysRecursive(trimmedCaps, 0); err != nil {
-		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: capabilities: " + err.Error()}}, false
+	if err := validateClientCapabilities(rawCaps); err != nil {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: " + err.Error()}}, false
 	}
 	rawClient, okClient := fields["clientInfo"]
 	trimmedClient := trimJSONWhitespace(rawClient)
@@ -970,14 +1077,14 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "aire_list_stations",
-			Description: "List and filter Spain's MITECO national air quality monitoring stations (775 stations, WGS84 EPSG:4326, INE-derived province/CCAA/timezone).",
+			Description: "List and filter Spain's MITECO national air quality monitoring stations (WGS84 EPSG:4326, INE-derived province/CCAA/timezone).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"search":    map[string]any{"type": "string", "description": "Optional accent-insensitive search matching European code, national code, name, municipality, province, or CCAA."},
-					"municipio": map[string]any{"type": "string", "description": "Optional municipality filter (prefers exact folded match)."},
-					"ccaa":      map[string]any{"type": "string", "description": "Optional Autonomous Community (CCAA) filter (e.g. Madrid, Canarias, Cataluña, País Vasco)."},
+					"search":    map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Optional non-blank accent-insensitive search matching European code, national code, name, municipality, province, or CCAA."},
+					"municipio": map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Optional non-blank municipality filter (prefers exact folded match)."},
+					"ccaa":      map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Optional non-blank Autonomous Community (CCAA) filter (e.g. Madrid, Canarias, Cataluña, País Vasco)."},
 					"limit":     map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum stations to return (default 50; 0 returns all matching stations)."},
 				},
 			},
@@ -985,28 +1092,29 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "aire_station_detail",
-			Description: "Resolve one MITECO air quality station by European code (e.g. ES2100A), 8-digit national code, or name, and return its metadata plus latest available hourly readings across NO2, O3, PM10, PM2.5, and SO2.",
+			Description: "Resolve one MITECO air quality station by European code (e.g. ES2100A), 8-digit national code, station name, or unique municipality, and return its metadata plus latest available hourly readings ordered by pollutant (NO2, O3, PM10, PM2.5, SO2).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"station"},
 				"properties": map[string]any{
-					"station": map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Station European code (e.g. ES2100A), 8-digit national code, or name."},
+					"station": map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Station European code (e.g. ES2100A), 8-digit national code, name, or unique municipality."},
 				},
 			},
 			Annotations: ro,
 		},
 		{
 			Name:        "aire_latest_readings",
-			Description: "Fetch latest hourly air quality readings from MITECO GeoServer WFS 2.0.0 sorted newest first, optionally filtered by one station or municipality.",
+			Description: "Fetch latest hourly air quality readings from MITECO GeoServer WFS 2.0.0 sorted newest first, optionally filtered by one station or municipality (mutually exclusive). Exact station codes absent from ca_red_estaciones fall back to a bounded direct WFS lookup.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"pollutant"},
+				"not":                  map[string]any{"required": []string{"station", "municipio"}},
 				"properties": map[string]any{
 					"pollutant": map[string]any{"type": "string", "enum": aire.ValidPollutantCodes, "description": "Pollutant code: NO2, O3, PM10, PM25 (PM2.5), or SO2."},
-					"station":   map[string]any{"type": "string", "description": "Optional station European code, national code, or name (mutually exclusive with municipio)."},
-					"municipio": map[string]any{"type": "string", "description": "Optional municipality filter (mutually exclusive with station)."},
+					"station":   map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Optional non-blank station European code, national code, or name (mutually exclusive with municipio)."},
+					"municipio": map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Optional non-blank municipality filter (mutually exclusive with station)."},
 					"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum readings to return (default 20, max 500)."},
 				},
 			},
@@ -1014,7 +1122,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "aire_nearest_stations",
-			Description: "Find the closest MITECO air quality monitoring stations to a WGS84 latitude/longitude coordinate using Haversine great-circle distance.",
+			Description: "Find the closest MITECO air quality monitoring stations to a WGS84 latitude/longitude coordinate using full-precision Haversine great-circle distance.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1022,7 +1130,7 @@ func listTools() []toolDefinition {
 				"properties": map[string]any{
 					"lat":       map[string]any{"type": "number", "minimum": -90, "maximum": 90, "description": "WGS84 latitude in degrees (-90 to 90)."},
 					"lon":       map[string]any{"type": "number", "minimum": -180, "maximum": 180, "description": "WGS84 longitude in degrees (-180 to 180)."},
-					"radius_km": map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 20050, "description": "Optional maximum search radius in kilometers."},
+					"radius_km": map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 20050, "description": "Optional maximum search radius in kilometers (> 0 and <= 20050)."},
 					"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum nearest stations to return (default 5, max 100)."},
 				},
 			},
@@ -1088,10 +1196,21 @@ func decodeIntegral(raw json.RawMessage, name string, minVal, maxVal int) (int, 
 	return int(n), nil
 }
 
-func decodeFloat(raw json.RawMessage, name string) (float64, error) {
-	v, err := aire.ParseExactJSONFloat64(raw)
-	if err != nil {
+func decodeDecimalInRange(raw json.RawMessage, name string, minInt, maxInt int64, exclusiveMin bool) (float64, error) {
+	trimmed := trimJSONWhitespace(raw)
+	if len(trimmed) == 0 {
 		return 0, fmt.Errorf("argument %q must be a finite number", name)
+	}
+	c := trimmed[0]
+	if !((c >= '0' && c <= '9') || c == '-') {
+		return 0, fmt.Errorf("argument %q must be a finite number", name)
+	}
+	v, err := aire.ParseExactDecimalInRange(string(trimmed), minInt, maxInt, exclusiveMin)
+	if err != nil {
+		if exclusiveMin {
+			return 0, fmt.Errorf("argument %q must be a finite decimal greater than %d and at most %d", name, minInt, maxInt)
+		}
+		return 0, fmt.Errorf("argument %q must be a finite decimal between %d and %d", name, minInt, maxInt)
 	}
 	return v, nil
 }
@@ -1294,7 +1413,6 @@ func handleToolCall(ctx context.Context, client *aire.Client, id json.RawMessage
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		// Enforce the exact published uppercase enum in MCP.
 		if !mcpAllowedPollutants[pollutant] {
 			return invalidParamsError(id, fmt.Sprintf("pollutant must be one of %s", strings.Join(aire.ValidPollutantCodes, ", ")))
 		}
@@ -1346,7 +1464,7 @@ func handleToolCall(ctx context.Context, client *aire.Client, id json.RawMessage
 		if !okLat {
 			return invalidParamsError(id, "lat is required")
 		}
-		lat, err := decodeFloat(rawLat, "lat")
+		lat, err := decodeDecimalInRange(rawLat, "lat", -90, 90, false)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
@@ -1354,7 +1472,7 @@ func handleToolCall(ctx context.Context, client *aire.Client, id json.RawMessage
 		if !okLon {
 			return invalidParamsError(id, "lon is required")
 		}
-		lon, err := decodeFloat(rawLon, "lon")
+		lon, err := decodeDecimalInRange(rawLon, "lon", -180, 180, false)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
@@ -1364,7 +1482,7 @@ func handleToolCall(ctx context.Context, client *aire.Client, id json.RawMessage
 			Limit: 5,
 		}
 		if r, ok := fields["radius_km"]; ok {
-			rk, err := decodeFloat(r, "radius_km")
+			rk, err := decodeDecimalInRange(r, "radius_km", 0, 20050, true)
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}

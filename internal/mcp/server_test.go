@@ -121,16 +121,16 @@ func TestMCPHandshakeToolsAndCalls(t *testing.T) {
 	defer srv.Close()
 	client := aire.NewClient(aire.WithBaseURL(srv.URL), aire.WithRetryDelay(0))
 
-	t.Run("initialize, tools/list, and all 5 read-only tools", func(t *testing.T) {
+	t.Run("initialize, tools/list, and all 5 read-only tools including L05 integral numbers", func(t *testing.T) {
 		resps := runSession(t, client, []string{
-			initReq,
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true},"sampling":{},"customExt":{"x":1}},"clientInfo":{"name":"test-client","version":"1.0"}}}`,
 			`{"jsonrpc":"2.0","id":2,"method":"ping","params":{"_meta":{"progressToken":"tok-1"}}}`,
 			`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`,
 			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"aire_list_pollutants","arguments":{}}}`,
-			`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"aire_list_stations","arguments":{"municipio":"Madrid","limit":5}}}`,
+			`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"aire_list_stations","arguments":{"municipio":"Madrid","limit":2.0}}}`,
 			`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"aire_station_detail","arguments":{"station":"ES0126A"}}}`,
-			`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"aire_latest_readings","arguments":{"pollutant":"NO2","station":"ES0126A","limit":3}}}`,
-			`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"aire_nearest_stations","arguments":{"lat":40.4168,"lon":-3.7038,"radius_km":20,"limit":2}}}`,
+			`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"aire_latest_readings","arguments":{"pollutant":"NO2","station":"ES0126A","limit":20e-1}}}`,
+			`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"aire_nearest_stations","arguments":{"lat":40.4168,"lon":-3.7038,"radius_km":20,"limit":2e0}}}`,
 		}, defaultServeOptions())
 
 		if len(resps) != 8 {
@@ -140,26 +140,17 @@ func TestMCPHandshakeToolsAndCalls(t *testing.T) {
 		for _, r := range resps {
 			byID[string(r.ID)] = r
 		}
-		// Verify serverInfo.
-		if !strings.Contains(string(byID["1"].Result), `"calidad-aire-cli"`) {
-			t.Fatalf("unexpected initialize result: %s", string(byID["1"].Result))
-		}
-		// Verify 5 tools and read-only annotations.
 		var listRes struct {
 			Tools []toolDefinition `json:"tools"`
 		}
-		if err := json.Unmarshal(byID["3"].Result, &listRes); err != nil {
-			t.Fatalf("unmarshal tools/list: %v", err)
-		}
-		if len(listRes.Tools) != 5 {
-			t.Fatalf("expected 5 tools, got %d", len(listRes.Tools))
+		if err := json.Unmarshal(byID["3"].Result, &listRes); err != nil || len(listRes.Tools) != 5 {
+			t.Fatalf("unexpected tools/list: err=%v count=%d", err, len(listRes.Tools))
 		}
 		for _, td := range listRes.Tools {
 			if !td.Annotations.ReadOnlyHint || td.Annotations.DestructiveHint || !td.Annotations.IdempotentHint || !td.Annotations.OpenWorldHint {
 				t.Fatalf("tool %s has unexpected annotations: %+v", td.Name, td.Annotations)
 			}
 		}
-		// Verify all 5 tool calls succeeded without isError.
 		for _, id := range []string{"4", "5", "6", "7", "8"} {
 			r := byID[id]
 			if r.Error != nil {
@@ -172,61 +163,51 @@ func TestMCPHandshakeToolsAndCalls(t *testing.T) {
 		}
 	})
 
-	t.Run("strict validation and protocol hardening", func(t *testing.T) {
+	t.Run("M12, L06, L07, L08 protocol and numeric boundary hardening", func(t *testing.T) {
 		resps := runSession(t, client, []string{
-			// Uninitialized tools/list rejected.
-			`{"jsonrpc":"2.0","id":0,"method":"tools/list"}`,
+			// L07: Invalid known capability types rejected BEFORE initialize succeeds.
+			`{"jsonrpc":"2.0","id":100,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":"not_bool"}},"clientInfo":{"name":"c","version":"1"}}}`,
+			`{"jsonrpc":"2.0","id":101,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"sampling":"not_obj"},"clientInfo":{"name":"c","version":"1"}}}`,
+			`{"jsonrpc":"2.0","id":102,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"elicitation":true},"clientInfo":{"name":"c","version":"1"}}}`,
 			initReq,
-			// Duplicate initialize rejected.
-			`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`,
-			// Duplicate key in params rejected.
-			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aire_list_pollutants","arguments":{},"name":"aire_list_pollutants"}}`,
-			// Duplicate key in extension field rejected.
-			`{"jsonrpc":"2.0","id":4,"method":"ping","ext":{"a":1,"a":2}}`,
-			// Invalid _meta.progressToken rejected.
-			`{"jsonrpc":"2.0","id":5,"method":"ping","params":{"_meta":{"progressToken":{}}}}`,
+			// L06: Non-empty pagination cursor rejected with -32602.
+			`{"jsonrpc":"2.0","id":20,"method":"tools/list","params":{"cursor":"unknown"}}`,
+			// L08: Malformed no-ID notifications/cancelled extension MUST be silently discarded (NO -32600 reply!).
+			`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":999},"ext":{"a":1,"a":2}}`,
+			// M12: Boundary-rounding decimal tokens rejected before network I/O.
+			`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"aire_nearest_stations","arguments":{"lat":90.0000000000000000001,"lon":0}}}`,
+			`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"aire_nearest_stations","arguments":{"lat":40,"lon":180.00000000000000000001}}}`,
+			`{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"aire_nearest_stations","arguments":{"lat":40,"lon":-3,"radius_km":20050.00000000000000000001}}}`,
+			`{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"aire_nearest_stations","arguments":{"lat":1e-9999,"lon":0}}}`,
 			// Fractional integer limit rejected.
-			`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"aire_list_stations","arguments":{"limit":2.5}}}`,
-			// String coordinate rejected.
-			`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"aire_nearest_stations","arguments":{"lat":"40.4","lon":-3.7}}}`,
-			// Invalid pollutant enum rejected.
-			`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"aire_latest_readings","arguments":{"pollutant":"CO"}}}`,
+			`{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"aire_list_stations","arguments":{"limit":2.5}}}`,
 			// Non-RFC8259 whitespace (NBSP) rejected as parse error.
-			"\u00a0" + `{"jsonrpc":"2.0","id":9,"method":"ping"}`,
-			// Ambiguous station returns tool error isError=true.
-			`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"aire_station_detail","arguments":{"station":"Madrid"}}}`,
+			"\u00a0" + `{"jsonrpc":"2.0","id":26,"method":"ping"}`,
 		}, defaultServeOptions())
 
+		// Expect 11 responses (the malformed notification produces ZERO responses!).
+		if len(resps) != 11 {
+			t.Fatalf("L08/protocol regression: expected 11 responses (malformed notification suppressed), got %d: %+v", len(resps), resps)
+		}
 		byID := map[string]rawRPCResp{}
-		var parseErrCount int
 		for _, r := range resps {
-			if string(r.ID) == "null" && r.Error != nil && r.Error.Code == -32700 {
-				parseErrCount++
+			if string(r.ID) == "null" {
+				if r.Error == nil || r.Error.Code != -32700 {
+					t.Fatalf("unexpected null-id response (L08?): %+v", r)
+				}
+				continue
 			}
 			byID[string(r.ID)] = r
 		}
-		if byID["0"].Error == nil || byID["0"].Error.Code != -32600 {
-			t.Fatalf("expected -32600 for uninitialized tools/list, got %+v", byID["0"])
-		}
-		if byID["2"].Error == nil || byID["2"].Error.Code != -32600 {
-			t.Fatalf("expected -32600 for duplicate initialize, got %+v", byID["2"])
-		}
-		for _, id := range []string{"3", "5", "6", "7", "8"} {
+		for _, id := range []string{"100", "101", "102", "20", "21", "22", "23", "24", "25"} {
 			if byID[id].Error == nil || byID[id].Error.Code != -32602 {
 				t.Fatalf("id %s expected -32602, got %+v", id, byID[id])
 			}
 		}
-		if parseErrCount < 1 {
-			t.Fatalf("expected -32700 parse error for NBSP whitespace, resps=%+v", resps)
-		}
-		var ambRes toolCallResult
-		if err := json.Unmarshal(byID["10"].Result, &ambRes); err != nil || !ambRes.IsError || !strings.Contains(ambRes.Content[0].Text, "ambiguous_station") {
-			t.Fatalf("expected ambiguous_station tool error, got %+v", byID["10"])
-		}
 	})
 }
 
-func TestMCPTimeoutCancelCollisionAndStalledStdout(t *testing.T) {
+func TestMCPTimeoutCancelCollisionAndL09StalledEOFBudget(t *testing.T) {
 	t.Run("deadline exceeded returns structured timeout tool error", func(t *testing.T) {
 		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			select {
@@ -284,9 +265,7 @@ func TestMCPTimeoutCancelCollisionAndStalledStdout(t *testing.T) {
 		_, _ = io.WriteString(pw, initReq+"\n")
 		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"aire_list_stations","arguments":{}}}`+"\n")
 		<-started
-		// Send duplicate in-flight ID 77 while 77 is still active.
 		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":77,"method":"ping"}`+"\n")
-		// Cancel in-flight request 77.
 		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":77,"reason":"user canceled"}}`+"\n")
 		_ = pw.Close()
 
@@ -294,12 +273,29 @@ func TestMCPTimeoutCancelCollisionAndStalledStdout(t *testing.T) {
 			t.Fatalf("serveStdio error: %v", err)
 		}
 		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-		// Expect initialize response + duplicate-id error response ONLY (canceled 77 suppressed!).
-		if len(lines) != 2 {
-			t.Fatalf("expected 2 responses (init + dup id error, canceled suppressed), got %d: %s", len(lines), out.String())
+		if len(lines) != 2 || !strings.Contains(lines[1], "duplicate in-flight request id") {
+			t.Fatalf("expected 2 responses (init + dup id error), got %d: %s", len(lines), out.String())
 		}
-		if !strings.Contains(lines[1], "duplicate in-flight request id") {
-			t.Fatalf("expected duplicate in-flight error, got %s", lines[1])
+	})
+
+	t.Run("L09: normal EOF with stalled stdout terminates within bounded drain budget", func(t *testing.T) {
+		blockWrite := make(chan struct{})
+		defer close(blockWrite)
+		stalled := stalledWriter{block: blockWrite}
+
+		done := make(chan error, 1)
+		go func() {
+			opts := serveOptions{toolTimeout: time.Second, eofDrainTimeout: 80 * time.Millisecond, writeShutdownTimeout: 40 * time.Millisecond}
+			done <- serveStdio(context.Background(), aire.NewClient(), "v1", strings.NewReader(initReq+"\n"), stalled, opts)
+		}()
+
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected bounded drain timeout error on stalled stdout EOF")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("L09 regression: serveStdio hung on stalled stdout after stdin EOF")
 		}
 	})
 

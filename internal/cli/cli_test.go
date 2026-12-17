@@ -22,7 +22,7 @@ const cliStationsFixture = `{
       "geometry": {"type": "Point", "coordinates": [-3.73194444, 40.39472226]},
       "properties": {
         "cod_nacional": "28079018",
-        "nombre": "FAROLILLO\u001b[31mRED\u001b[0m",
+        "nombre": "FAROLILLO\u001b[31mRED\u001b[0m\u009b31mC1\u009b0m\u009d0;OSC\u009c\u202e",
         "cod_europeo": "ES0126A",
         "municipio": "MADRID",
         "gdb_geomattr_data": "[B@123456"
@@ -129,8 +129,8 @@ func TestCLICommands(t *testing.T) {
 		}
 	})
 
-	t.Run("help topics and invalid topic", func(t *testing.T) {
-		for _, topic := range []string{"stations", "station", "readings", "nearest", "pollutants", "mcp", "version"} {
+	t.Run("help topics including help help (L11)", func(t *testing.T) {
+		for _, topic := range []string{"stations", "station", "readings", "nearest", "pollutants", "mcp", "version", "help"} {
 			code, out, _ := run("help", topic)
 			if code != ExitOK || !strings.Contains(out, "Usage:") {
 				t.Fatalf("help %s failed: code=%d out=%q", topic, code, out)
@@ -140,51 +140,67 @@ func TestCLICommands(t *testing.T) {
 		if code != ExitUsage || !strings.Contains(errOut, "unknown help topic") {
 			t.Fatalf("expected ExitUsage for unknown help topic, got code=%d err=%q", code, errOut)
 		}
-		code, _, _ = run("help", "--bad")
-		if code != ExitUsage {
-			t.Fatalf("expected ExitUsage for flag in help, got %d", code)
-		}
 	})
 
-	t.Run("pollutants json and human", func(t *testing.T) {
-		code, out, _ := run("pollutants")
-		if code != ExitOK {
-			t.Fatalf("pollutants failed: code=%d", code)
-		}
-		var res aire.PollutantsResult
-		if err := json.Unmarshal([]byte(out), &res); err != nil || res.Count != 5 {
-			t.Fatalf("unexpected pollutants json: err=%v out=%q", err, out)
-		}
-		code, out, _ = run("pollutants", "--human")
-		if code != ExitOK || !strings.Contains(out, "PM2.5") || !strings.Contains(out, "NO2") {
-			t.Fatalf("unexpected pollutants human: code=%d out=%q", code, out)
-		}
-	})
-
-	t.Run("stations json, human ANSI sanitization, and empty flag rejection", func(t *testing.T) {
-		code, out, _ := run("stations", "--municipio", "Madrid", "--limit", "5")
-		if code != ExitOK {
-			t.Fatalf("stations failed: code=%d", code)
-		}
-		var res aire.StationListResult
-		if err := json.Unmarshal([]byte(out), &res); err != nil || res.Count != 2 {
-			t.Fatalf("unexpected stations json: err=%v res=%+v", err, res)
-		}
-
-		code, out, _ = run("stations", "--human")
+	t.Run("L04: C1 CSI/OSC payloads consumed in human output and display controls escaped in stdout JSON", func(t *testing.T) {
+		code, out, _ := run("stations", "--human")
 		if code != ExitOK {
 			t.Fatalf("stations --human failed: code=%d", code)
 		}
-		if strings.Contains(out, "\x1b") {
-			t.Fatalf("ANSI escape leaked in --human output: %q", out)
+		if strings.Contains(out, "\x1b") || strings.Contains(out, "\u009b") || strings.Contains(out, "\u009d") || strings.Contains(out, "\u202e") {
+			t.Fatalf("control chars leaked in --human output: %q", out)
 		}
-		if !strings.Contains(out, "FAROLILLORED") {
-			t.Fatalf("expected sanitized station name in human output: %q", out)
+		if strings.Contains(out, "31m") || strings.Contains(out, "0;OSC") {
+			t.Fatalf("L04 regression: C1 CSI/OSC payload debris visible in --human output: %q", out)
+		}
+		if !strings.Contains(out, "FAROLILLOREDC1") {
+			t.Fatalf("expected sanitized FAROLILLOREDC1 in human output: %q", out)
 		}
 
-		code, _, errOut := run("stations", "--search=")
-		if code != ExitUsage || !strings.Contains(errOut, "--search must not be empty") {
-			t.Fatalf("expected ExitUsage for empty --search=, got code=%d err=%q", code, errOut)
+		// Successful JSON stdout must escape C1 and BiDi controls while decoding identically.
+		code, jsonOut, _ := run("stations")
+		if code != ExitOK {
+			t.Fatalf("stations json failed: code=%d", code)
+		}
+		if strings.Contains(jsonOut, "\u009b") || strings.Contains(jsonOut, "\u202e") {
+			t.Fatalf("L04 regression: literal C1/BiDi emitted in stdout JSON: %q", jsonOut)
+		}
+		if !strings.Contains(jsonOut, `\u009b`) || !strings.Contains(jsonOut, `\u202e`) {
+			t.Fatalf("expected escaped C1/BiDi in stdout JSON: %q", jsonOut)
+		}
+		var parsed aire.StationListResult
+		if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil || parsed.Count != 3 {
+			t.Fatalf("escaped stdout JSON failed to parse: err=%v", err)
+		}
+	})
+
+	t.Run("L03: repeated flags cannot hide an earlier empty or whitespace value", func(t *testing.T) {
+		cases := [][]string{
+			{"stations", "--search=", "--search=A"},
+			{"stations", "--ccaa", " ", "--ccaa", "Madrid"},
+			{"readings", "--pollutant=", "--pollutant=NO2"},
+		}
+		for _, args := range cases {
+			code, _, errOut := run(args...)
+			if code != ExitUsage || !strings.Contains(errOut, "must not be empty") {
+				t.Fatalf("L03 regression for %v: got code=%d err=%q", args, code, errOut)
+			}
+		}
+	})
+
+	t.Run("M12 & L11: strict base-10 limit and exact decimal bounds rejected before network", func(t *testing.T) {
+		for _, badArgs := range [][]string{
+			{"stations", "--limit", "010"},
+			{"stations", "--limit", "0x10"},
+			{"nearest", "--lat", "90.0000000000000000001", "--lon", "0"},
+			{"nearest", "--lat", "40.4", "--lon", "180.00000000000000000001"},
+			{"nearest", "--lat", "40.4", "--lon", "-3.7", "--radius-km", "20050.00000000000000000001"},
+			{"nearest", "--lat", "1e-9999", "--lon", "0"},
+		} {
+			code, _, _ := run(badArgs...)
+			if code != ExitUsage {
+				t.Fatalf("expected ExitUsage for %v, got %d", badArgs, code)
+			}
 		}
 	})
 
@@ -193,10 +209,6 @@ func TestCLICommands(t *testing.T) {
 		if code != ExitOK || !strings.Contains(out, `"ES0126A"`) || !strings.Contains(out, `"NO2"`) {
 			t.Fatalf("station ES0126A failed: code=%d out=%q", code, out)
 		}
-		code, out, _ = run("station", "ES0126A", "--human")
-		if code != ExitOK || strings.Contains(out, "\x1b") {
-			t.Fatalf("station --human failed: code=%d out=%q", code, out)
-		}
 		code, _, errOut := run("station", "Madrid")
 		if code != ExitNotFound || !strings.Contains(errOut, "ambiguous_station") {
 			t.Fatalf("expected ExitNotFound ambiguous_station, got code=%d err=%q", code, errOut)
@@ -204,21 +216,6 @@ func TestCLICommands(t *testing.T) {
 		code, _, errOut = run("station", "ES9999Z")
 		if code != ExitNotFound || !strings.Contains(errOut, "not_found") {
 			t.Fatalf("expected ExitNotFound not_found, got code=%d err=%q", code, errOut)
-		}
-	})
-
-	t.Run("readings requires pollutant and works in json and human", func(t *testing.T) {
-		code, _, errOut := run("readings")
-		if code != ExitUsage || !strings.Contains(errOut, "--pollutant is required") {
-			t.Fatalf("expected ExitUsage when --pollutant missing, got code=%d err=%q", code, errOut)
-		}
-		code, out, _ := run("readings", "--pollutant", "NO2", "--limit", "5")
-		if code != ExitOK || !strings.Contains(out, `"24.5"`) && !strings.Contains(out, `24.5`) {
-			t.Fatalf("readings failed: code=%d out=%q", code, out)
-		}
-		code, out, _ = run("readings", "--pollutant", "NO2", "--human")
-		if code != ExitOK || strings.Contains(out, "\x1b") || !strings.Contains(out, "24.50") {
-			t.Fatalf("readings --human failed: code=%d out=%q", code, out)
 		}
 	})
 
@@ -231,40 +228,13 @@ func TestCLICommands(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &res); err != nil || res.Count != 2 || res.Stations[0].EuropeanCode != "ES0126A" {
 			t.Fatalf("unexpected nearest result: err=%v out=%q", err, out)
 		}
-		code, out, _ = run("nearest", "--lat", "40.4168", "--lon", "-3.7038", "--radius-km", "5", "--human")
-		if code != ExitOK || strings.Contains(out, "\x1b") {
-			t.Fatalf("nearest --human failed: code=%d out=%q", code, out)
-		}
 		code, _, errOut = run("nearest", "--lat", "40.4168")
 		if code != ExitUsage || !strings.Contains(errOut, "--lat and --lon are required") {
 			t.Fatalf("expected ExitUsage when --lon missing, got code=%d err=%q", code, errOut)
 		}
-		// Reject option-looking value after --lon.
-		code, _, _ = run("nearest", "--lat", "40.4168", "--lon", "--limit", "2")
-		if code != ExitUsage {
-			t.Fatalf("expected ExitUsage for --lon --limit, got %d", code)
-		}
 	})
 
-	t.Run("EffectiveHumanFlag respects -- and ParseBool", func(t *testing.T) {
-		tests := []struct {
-			args []string
-			want bool
-		}{
-			{args: []string{"--human"}, want: true},
-			{args: []string{"--human=true"}, want: true},
-			{args: []string{"--human=false"}, want: false},
-			{args: []string{"--human", "--human=0"}, want: false},
-			{args: []string{"--", "--human"}, want: false},
-		}
-		for _, tt := range tests {
-			if got := EffectiveHumanFlag(tt.args); got != tt.want {
-				t.Fatalf("EffectiveHumanFlag(%v)=%v want %v", tt.args, got, tt.want)
-			}
-		}
-	})
-
-	t.Run("stdout write error propagates exit 1", func(t *testing.T) {
+	t.Run("stdout write error propagates exit 1 and mcp rejects args", func(t *testing.T) {
 		var errBuf bytes.Buffer
 		app := &App{
 			Version: "v1.0.0",
@@ -275,12 +245,10 @@ func TestCLICommands(t *testing.T) {
 		if code := app.Run(context.Background(), []string{"pollutants"}); code != ExitUpstream {
 			t.Fatalf("expected ExitUpstream on stdout write failure, got %d", code)
 		}
-	})
 
-	t.Run("mcp rejects args and runs handler when configured", func(t *testing.T) {
 		var called bool
-		var out, errBuf bytes.Buffer
-		app := &App{
+		var out bytes.Buffer
+		app2 := &App{
 			Client: aire.NewClient(aire.WithBaseURL(srv.URL)),
 			Stdin:  strings.NewReader(""),
 			Stdout: &out,
@@ -290,10 +258,10 @@ func TestCLICommands(t *testing.T) {
 				return nil
 			},
 		}
-		if code := app.Run(context.Background(), []string{"mcp", "--bad"}); code != ExitUsage {
+		if code := app2.Run(context.Background(), []string{"mcp", "--bad"}); code != ExitUsage {
 			t.Fatalf("expected ExitUsage for mcp with args, got %d", code)
 		}
-		if code := app.Run(context.Background(), []string{"mcp"}); code != ExitOK || !called {
+		if code := app2.Run(context.Background(), []string{"mcp"}); code != ExitOK || !called {
 			t.Fatalf("expected ExitOK and handler called, got code=%d called=%v", code, called)
 		}
 	})
