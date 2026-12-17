@@ -205,6 +205,55 @@ func TestMCPHandshakeToolsAndCalls(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("freshness indicators and strict timestamp upstream_error over MCP", func(t *testing.T) {
+		staleNow := time.Date(2026, 12, 17, 22, 0, 0, 0, time.UTC)
+		staleClient := aire.NewClient(
+			aire.WithBaseURL(srv.URL),
+			aire.WithRetryDelay(0),
+			aire.WithNowFunc(func() time.Time { return staleNow }),
+		)
+		resps := runSession(t, staleClient, []string{
+			initReq,
+			`{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"aire_latest_readings","arguments":{"pollutant":"NO2","station":"ES0126A","limit":1}}}`,
+		}, defaultServeOptions())
+		if len(resps) != 2 {
+			t.Fatalf("expected 2 responses, got %d", len(resps))
+		}
+		var tc toolCallResult
+		if err := json.Unmarshal(resps[1].Result, &tc); err != nil || tc.IsError || len(tc.Content) != 1 {
+			t.Fatalf("unexpected toolCallResult: err=%v tc=%+v", err, tc)
+		}
+		var res aire.ReadingsResult
+		if err := json.Unmarshal([]byte(tc.Content[0].Text), &res); err != nil {
+			t.Fatalf("failed to parse ReadingsResult from MCP text: %v", err)
+		}
+		if res.Count != 1 || !res.Readings[0].Stale || res.Readings[0].AgeHours == nil || *res.Readings[0].AgeHours != 8.0 {
+			t.Fatalf("expected stale 8.0h reading over MCP, got %+v", res.Readings)
+		}
+		if len(res.Warnings) == 0 || !strings.Contains(strings.ToLower(strings.Join(res.Warnings, " ")), "stale") {
+			t.Fatalf("expected stale warning over MCP, got %v", res.Warnings)
+		}
+
+		badTSSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("typeNames") == aire.LayerStations {
+				_, _ = w.Write([]byte(mcpStationsFixture))
+				return
+			}
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":28079018,"cod_estacion_dem":"ES0126A","nombre":"FAROLILLO","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":31.2,"fecha_date":"2026-12-17T14:00:00"}}],"numberReturned":1}`))
+		}))
+		defer badTSSrv.Close()
+		badClient := aire.NewClient(aire.WithBaseURL(badTSSrv.URL), aire.WithRetryDelay(0))
+		badResps := runSession(t, badClient, []string{
+			initReq,
+			`{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"aire_latest_readings","arguments":{"pollutant":"NO2","station":"ES0126A","limit":1}}}`,
+		}, defaultServeOptions())
+		var badTC toolCallResult
+		if err := json.Unmarshal(badResps[1].Result, &badTC); err != nil || !badTC.IsError || !strings.Contains(badTC.Content[0].Text, `"upstream_error"`) {
+			t.Fatalf("expected upstream_error for offset-less fecha_date over MCP, got %+v", badTC)
+		}
+	})
 }
 
 func TestMCPTimeoutCancelCollisionAndL09StalledEOFBudget(t *testing.T) {

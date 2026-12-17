@@ -156,7 +156,7 @@ const sampleNO2ReadingsGeoJSON = `{
         "dato": 6.5,
         "situacion": 0,
         "leyenda": "<=50 ug/m3",
-        "fecha_date": "",
+        "fecha_date": "2026-12-17T14:00:00Z",
         "gdb_geomattr_data": null
       }
     }
@@ -945,27 +945,350 @@ func TestM07UnroundedHaversineRanking(t *testing.T) {
 }
 
 func TestM08StrictTimestampOffsetsAndFractions(t *testing.T) {
-	t.Run("invalid RFC3339 offsets fall back to UTC fecha instead of fabricating instants", func(t *testing.T) {
-		utc, _, err := parseReadingTimestampStrict("2026-12-17T14:00:00+24:00", "2026/12/17 14:00:00", locMadrid)
-		if err != nil || utc != "2026-12-17T14:00:00Z" {
-			t.Fatalf("got utc=%q err=%v, want 2026-12-17T14:00:00Z", utc, err)
+	tests := []struct {
+		name      string
+		fechaDate string
+		fecha     string
+		loc       *time.Location
+		wantUTC   string
+		wantLocal string
+		wantErr   bool
+	}{
+		{
+			name:      "explicit Z with matching fecha",
+			fechaDate: "2026-12-17T14:00:00Z",
+			fecha:     "2026/12/17 14:00:00",
+			loc:       locMadrid,
+			wantUTC:   "2026-12-17T14:00:00Z",
+			wantLocal: "2026-12-17T15:00:00+01:00",
+		},
+		{
+			name:      "explicit Z with empty fecha",
+			fechaDate: "2026-12-17T14:00:00Z",
+			fecha:     "",
+			loc:       locCanary,
+			wantUTC:   "2026-12-17T14:00:00Z",
+			wantLocal: "2026-12-17T14:00:00Z",
+		},
+		{
+			name:      "explicit positive offset with matching UTC fecha",
+			fechaDate: "2026-12-17T15:00:00+01:00",
+			fecha:     "2026/12/17 14:00:00",
+			loc:       locMadrid,
+			wantUTC:   "2026-12-17T14:00:00Z",
+			wantLocal: "2026-12-17T15:00:00+01:00",
+		},
+		{
+			name:      "explicit negative offset with empty fecha",
+			fechaDate: "2026-12-17T09:00:00-05:00",
+			fecha:     "",
+			loc:       locMadrid,
+			wantUTC:   "2026-12-17T14:00:00Z",
+			wantLocal: "2026-12-17T15:00:00+01:00",
+		},
+		{
+			name:      "fractional seconds preserved",
+			fechaDate: "2026-12-17T14:00:00.789Z",
+			fecha:     "2026/12/17 14:00:00",
+			loc:       locMadrid,
+			wantUTC:   "2026-12-17T14:00:00.789Z",
+			wantLocal: "2026-12-17T15:00:00.789+01:00",
+		},
+		{
+			name:      "nil location omits local timestamp instead of defaulting to Madrid",
+			fechaDate: "2026-12-17T14:00:00Z",
+			fecha:     "2026/12/17 14:00:00",
+			loc:       nil,
+			wantUTC:   "2026-12-17T14:00:00Z",
+			wantLocal: "",
+		},
+		{
+			name:      "offset-less fecha_date rejected instead of assuming UTC",
+			fechaDate: "2026-12-17T17:00:00",
+			fecha:     "2026/12/17 17:00:00",
+			loc:       locMadrid,
+			wantErr:   true,
+		},
+		{
+			name:      "empty fecha_date with only fecha rejected instead of assuming UTC",
+			fechaDate: "",
+			fecha:     "2026/12/17 14:00:00",
+			loc:       locMadrid,
+			wantErr:   true,
+		},
+		{
+			name:      "invalid RFC3339 offset hour +24:00 rejected",
+			fechaDate: "2026-12-17T14:00:00+24:00",
+			fecha:     "2026/12/17 14:00:00",
+			loc:       locMadrid,
+			wantErr:   true,
+		},
+		{
+			name:      "invalid RFC3339 offset minute +02:60 rejected",
+			fechaDate: "2026-12-17T14:00:00+02:60",
+			fecha:     "2026/12/17 14:00:00",
+			loc:       locMadrid,
+			wantErr:   true,
+		},
+		{
+			name:      "mismatched fecha vs fecha_date rejected",
+			fechaDate: "2026-12-17T14:00:00Z",
+			fecha:     "2026/12/17 15:00:00",
+			loc:       locMadrid,
+			wantErr:   true,
+		},
+		{
+			name:      "unparseable fecha alongside valid fecha_date rejected",
+			fechaDate: "2026-12-17T14:00:00Z",
+			fecha:     "not-a-date",
+			loc:       locMadrid,
+			wantErr:   true,
+		},
+		{
+			name:      "both timestamps unreadable rejected",
+			fechaDate: "not-a-date",
+			fecha:     "also-bad",
+			loc:       locMadrid,
+			wantErr:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, utc, local, err := parseReadingTimestampStrict(tt.fechaDate, tt.fecha, tt.loc)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got utc=%q local=%q", utc, local)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if utc != tt.wantUTC || local != tt.wantLocal {
+				t.Fatalf("got utc=%q local=%q, want utc=%q local=%q", utc, local, tt.wantUTC, tt.wantLocal)
+			}
+		})
+	}
+
+	t.Run("Readings rejects offset-less and missing fecha_date rows as UpstreamError", func(t *testing.T) {
+		badPayloads := []string{
+			`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":28079018,"cod_estacion_dem":"ES0126A","nombre":"FAROLILLO","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":10,"fecha_date":"2026-12-17T14:00:00"}}],"numberReturned":1}`,
+			`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":28079018,"cod_estacion_dem":"ES0126A","nombre":"FAROLILLO","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":10,"fecha_date":""}}],"numberReturned":1}`,
+			`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":28079018,"cod_estacion_dem":"ES0126A","nombre":"FAROLILLO","magnitud":"NO2","fecha":"2026/12/17 15:00:00","dato":10,"fecha_date":"2026-12-17T14:00:00Z"}}],"numberReturned":1}`,
 		}
-		utc2, _, err := parseReadingTimestampStrict("2026-12-17T14:00:00+02:60", "2026/12/17 14:00:00", locMadrid)
-		if err != nil || utc2 != "2026-12-17T14:00:00Z" {
-			t.Fatalf("got utc2=%q err=%v, want 2026-12-17T14:00:00Z", utc2, err)
+		for _, payload := range badPayloads {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Query().Get("typeNames") == LayerStations {
+					_, _ = w.Write([]byte(sampleStationsGeoJSON))
+					return
+				}
+				_, _ = w.Write([]byte(payload))
+			}))
+			client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+			_, err := client.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES0126A", Limit: 1})
+			srv.Close()
+			var upErr *UpstreamError
+			if !errors.As(err, &upErr) {
+				t.Fatalf("expected UpstreamError for payload %s, got %T: %v", payload, err, err)
+			}
+		}
+	})
+}
+
+func TestFreshnessNullDatoNegativeConcentrationAndINETimezone(t *testing.T) {
+	t.Run("freshness age_hours, stale flag, and warnings in Readings and StationDetail", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Query().Get("typeNames") {
+			case LayerStations:
+				_, _ = w.Write([]byte(sampleStationsGeoJSON))
+			case "evaluacionambiental:ca_vestacion_lecturas_horarias_NO2":
+				_, _ = w.Write([]byte(sampleES2100ANO2GeoJSON)) // 2026-12-17T14:00:00Z
+			case "evaluacionambiental:ca_vestacion_lecturas_horarias_PM25":
+				_, _ = w.Write([]byte(samplePM25ReadingsGeoJSON)) // 2026-12-17T15:00:00Z
+			default:
+				_, _ = w.Write([]byte(emptyGeoJSON))
+			}
+		}))
+		defer srv.Close()
+
+		// Fresh clock: 2026-12-17T16:30:00Z (NO2 is 2.5h old, PM2.5 is 1.5h old -> neither stale).
+		freshNow := time.Date(2026, 12, 17, 16, 30, 0, 0, time.UTC)
+		freshClient := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithNowFunc(func() time.Time { return freshNow }))
+		resFresh, err := freshClient.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES2100A", Limit: 1})
+		if err != nil {
+			t.Fatalf("fresh Readings failed: %v", err)
+		}
+		if resFresh.Readings[0].Stale || resFresh.Readings[0].AgeHours == nil || *resFresh.Readings[0].AgeHours != 2.5 {
+			t.Fatalf("expected fresh 2.5h reading, got stale=%v age=%v", resFresh.Readings[0].Stale, resFresh.Readings[0].AgeHours)
+		}
+		if len(resFresh.Warnings) != 0 {
+			t.Fatalf("expected no stale warning for fresh reading, got %v", resFresh.Warnings)
+		}
+
+		// Boundary clock: 2026-12-17T20:00:00Z (NO2 is exactly 6.0h old -> not stale).
+		boundaryNow := time.Date(2026, 12, 17, 20, 0, 0, 0, time.UTC)
+		boundaryClient := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithNowFunc(func() time.Time { return boundaryNow }))
+		resBoundary, err := boundaryClient.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES2100A", Limit: 1})
+		if err != nil {
+			t.Fatalf("boundary Readings failed: %v", err)
+		}
+		if resBoundary.Readings[0].Stale || resBoundary.Readings[0].AgeHours == nil || *resBoundary.Readings[0].AgeHours != 6.0 {
+			t.Fatalf("expected non-stale 6.0h reading, got stale=%v age=%v", resBoundary.Readings[0].Stale, resBoundary.Readings[0].AgeHours)
+		}
+
+		// Stale clock: 2026-12-17T20:30:00Z (NO2 is 6.5h old -> stale; PM2.5 is 5.5h old -> fresh).
+		staleNow := time.Date(2026, 12, 17, 20, 30, 0, 0, time.UTC)
+		staleClient := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithNowFunc(func() time.Time { return staleNow }))
+		resStale, err := staleClient.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES2100A", Limit: 1})
+		if err != nil {
+			t.Fatalf("stale Readings failed: %v", err)
+		}
+		if !resStale.Readings[0].Stale || resStale.Readings[0].AgeHours == nil || *resStale.Readings[0].AgeHours != 6.5 {
+			t.Fatalf("expected stale 6.5h reading, got stale=%v age=%v", resStale.Readings[0].Stale, resStale.Readings[0].AgeHours)
+		}
+		if len(resStale.Warnings) == 0 || !strings.Contains(strings.ToLower(strings.Join(resStale.Warnings, " ")), "stale") {
+			t.Fatalf("expected stale warning in Readings, got %v", resStale.Warnings)
+		}
+
+		detail, err := staleClient.StationDetail(context.Background(), "ES2100A")
+		if err != nil {
+			t.Fatalf("stale StationDetail failed: %v", err)
+		}
+		if len(detail.Warnings) == 0 || !strings.Contains(strings.Join(detail.Warnings, " "), "NO2") {
+			t.Fatalf("expected stale warning mentioning NO2 in StationDetail, got %v", detail.Warnings)
 		}
 	})
 
-	t.Run("fractional seconds preserved", func(t *testing.T) {
-		utc, local, err := parseReadingTimestampStrict("2026-12-17T14:00:00.789Z", "", locMadrid)
-		if err != nil || utc != "2026-12-17T14:00:00.789Z" || local != "2026-12-17T15:00:00.789+01:00" {
-			t.Fatalf("fractional seconds dropped: utc=%q local=%q err=%v", utc, local, err)
+	t.Run("null dato omits wfs_legend and wfs_situation_code with warning", func(t *testing.T) {
+		payload := `{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":28079018,"cod_estacion_dem":"ES0126A","nombre":"FAROLILLO","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":null,"situacion":0,"leyenda":"bueno","fecha_date":"2026-12-17T14:00:00Z"}}],"numberReturned":1}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("typeNames") == LayerStations {
+				_, _ = w.Write([]byte(sampleStationsGeoJSON))
+				return
+			}
+			_, _ = w.Write([]byte(payload))
+		}))
+		defer srv.Close()
+
+		now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithNowFunc(func() time.Time { return now }))
+		res, err := client.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES0126A", Limit: 1})
+		if err != nil {
+			t.Fatalf("Readings with null dato failed: %v", err)
+		}
+		if res.Count != 1 {
+			t.Fatalf("expected 1 reading, got %d", res.Count)
+		}
+		r0 := res.Readings[0]
+		if r0.Value != nil || r0.WFSLegend != "" || r0.WFSSituationCode != nil {
+			t.Fatalf("expected null value with omitted wfs_legend and wfs_situation_code, got %+v", r0)
+		}
+		rawJSON, _ := json.Marshal(r0)
+		if strings.Contains(string(rawJSON), "wfs_legend") || strings.Contains(string(rawJSON), "wfs_situation_code") || strings.Contains(string(rawJSON), "bueno") {
+			t.Fatalf("wfs_legend/wfs_situation_code leaked for null dato: %s", string(rawJSON))
+		}
+		if len(res.Warnings) == 0 {
+			t.Fatalf("expected warning explaining omitted upstream legend/situation for null dato")
 		}
 	})
 
-	t.Run("both timestamps unreadable returns error", func(t *testing.T) {
-		if _, _, err := parseReadingTimestampStrict("not-a-date", "also-bad", locMadrid); err == nil {
-			t.Fatal("expected error for unreadable timestamps")
+	t.Run("negative concentrations discarded with warning or rejected when all rows invalid", func(t *testing.T) {
+		allNeg := `{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":28079018,"cod_estacion_dem":"ES0126A","nombre":"FAROLILLO","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":-5.2,"situacion":0,"leyenda":"<=50 ug/m3","fecha_date":"2026-12-17T14:00:00Z"}}],"numberReturned":1}`
+		mixed := `{"type":"FeatureCollection","features":[
+			{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":28079018,"cod_estacion_dem":"ES0126A","nombre":"FAROLILLO","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":-999,"situacion":0,"leyenda":"<=50 ug/m3","fecha_date":"2026-12-17T14:00:00Z"}},
+			{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":28079018,"cod_estacion_dem":"ES0126A","nombre":"FAROLILLO","magnitud":"NO2","fecha":"2026/12/17 13:00:00","dato":12.4,"situacion":0,"leyenda":"<=50 ug/m3","fecha_date":"2026-12-17T13:00:00Z"}}
+		],"numberReturned":2}`
+
+		now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+
+		srvAllNeg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("typeNames") == LayerStations {
+				_, _ = w.Write([]byte(sampleStationsGeoJSON))
+				return
+			}
+			_, _ = w.Write([]byte(allNeg))
+		}))
+		_, err := NewClient(WithBaseURL(srvAllNeg.URL), WithRetryDelay(0), WithNowFunc(func() time.Time { return now })).Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES0126A", Limit: 1})
+		srvAllNeg.Close()
+		var upErr *UpstreamError
+		if !errors.As(err, &upErr) {
+			t.Fatalf("expected UpstreamError when all readings have negative dato, got %T: %v", err, err)
+		}
+
+		srvMixed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("typeNames") == LayerStations {
+				_, _ = w.Write([]byte(sampleStationsGeoJSON))
+				return
+			}
+			_, _ = w.Write([]byte(mixed))
+		}))
+		defer srvMixed.Close()
+		res, err := NewClient(WithBaseURL(srvMixed.URL), WithRetryDelay(0), WithNowFunc(func() time.Time { return now })).Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES0126A", Limit: 5})
+		if err != nil {
+			t.Fatalf("mixed Readings failed: %v", err)
+		}
+		if res.Count != 1 || res.Readings[0].Value == nil || *res.Readings[0].Value != 12.4 {
+			t.Fatalf("expected only valid 12.4 reading after discarding negative row, got %+v", res.Readings)
+		}
+		if len(res.Warnings) == 0 || !strings.Contains(strings.ToLower(strings.Join(res.Warnings, " ")), "negative") {
+			t.Fatalf("expected warning about discarded negative concentration, got %v", res.Warnings)
+		}
+	})
+
+	t.Run("unrecognized or missing INE cod_nacional prefix omits timezone instead of defaulting to Madrid", func(t *testing.T) {
+		if LocationForTimezone("") != nil || LocationForTimezone("Invalid/Zone") != nil {
+			t.Fatalf("LocationForTimezone must return nil for unknown/empty timezone")
+		}
+		cat := `{"type":"FeatureCollection","features":[
+			{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":"99001001","cod_europeo":"ES9001A","nombre":"UNKNOWN PROV","municipio":"TEST"}},
+			{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":"","cod_europeo":"ES9002A","nombre":"NO NAT CODE","municipio":"TEST"}}
+		],"numberMatched":2,"numberReturned":2}`
+		rdg := `{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.7,40.4]},"properties":{"cod_nacional":99001001,"cod_estacion_dem":"ES9001A","nombre":"UNKNOWN PROV","magnitud":"NO2","fecha":"2026/12/17 14:00:00","dato":8.0,"situacion":0,"leyenda":"<=50 ug/m3","fecha_date":"2026-12-17T14:00:00Z"}}],"numberMatched":1,"numberReturned":1}`
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("typeNames") == LayerStations {
+				_, _ = w.Write([]byte(cat))
+				return
+			}
+			_, _ = w.Write([]byte(rdg))
+		}))
+		defer srv.Close()
+
+		now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+		client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithNowFunc(func() time.Time { return now }))
+
+		stList, err := client.Stations(context.Background(), StationFilterOptions{})
+		if err != nil {
+			t.Fatalf("Stations failed: %v", err)
+		}
+		for _, st := range stList.Stations {
+			if st.Timezone != "" {
+				t.Fatalf("expected empty timezone for %s (cod_nacional=%q), got %q", st.EuropeanCode, st.NationalCode, st.Timezone)
+			}
+		}
+		rawSt, _ := json.Marshal(stList.Stations[0])
+		if strings.Contains(string(rawSt), `"timezone"`) {
+			t.Fatalf("expected timezone omitted from JSON when unknown: %s", string(rawSt))
+		}
+		if len(stList.Warnings) == 0 {
+			t.Fatalf("expected warning on Stations when timezone cannot be resolved")
+		}
+
+		rdgRes, err := client.Readings(context.Background(), ReadingsOptions{Pollutant: "NO2", Station: "ES9001A", Limit: 1})
+		if err != nil {
+			t.Fatalf("Readings failed: %v", err)
+		}
+		r0 := rdgRes.Readings[0]
+		if r0.Timezone != "" || r0.MeasuredAtLocal != "" || r0.MeasuredAtUTC != "2026-12-17T14:00:00Z" {
+			t.Fatalf("expected omitted timezone/measured_at_local and preserved UTC, got %+v", r0)
+		}
+		if len(rdgRes.Warnings) == 0 || !strings.Contains(strings.ToLower(strings.Join(rdgRes.Warnings, " ")), "timezone") {
+			t.Fatalf("expected timezone warning on Readings, got %v", rdgRes.Warnings)
 		}
 	})
 }

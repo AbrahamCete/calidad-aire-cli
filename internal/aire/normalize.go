@@ -33,6 +33,9 @@ const (
 	maxDecimalTokenLen           = 128
 	maxDecimalAbsExponent        = 300
 
+	// StaleReadingThreshold is the maximum age before a published hourly reading is marked stale.
+	StaleReadingThreshold = 6 * time.Hour
+
 	// LayerStations is the MITECO GeoServer WFS layer for the national air quality station network.
 	LayerStations = "evaluacionambiental:ca_red_estaciones"
 )
@@ -192,21 +195,41 @@ var ineProvinces = map[string]ineProvince{
 
 func lookupProvinceFromNationalCode(nationalCode string) (code string, info ineProvince, ok bool) {
 	if len(nationalCode) < 2 {
-		return "", ineProvince{Timezone: tzMadrid}, false
+		return "", ineProvince{}, false
 	}
 	prefix := nationalCode[:2]
 	if p, found := ineProvinces[prefix]; found {
 		return prefix, p, true
 	}
-	return "", ineProvince{Timezone: tzMadrid}, false
+	return "", ineProvince{}, false
 }
 
-// LocationForTimezone returns the loaded IANA *time.Location for a station timezone string.
+// LocationForTimezone returns the loaded IANA *time.Location for a validated station timezone string,
+// or nil if the timezone is empty or unrecognized (never silently defaulting to Europe/Madrid).
 func LocationForTimezone(tz string) *time.Location {
-	if tz == tzCanary {
+	switch tz {
+	case tzMadrid:
+		return locMadrid
+	case tzCanary:
 		return locCanary
+	default:
+		return nil
 	}
-	return locMadrid
+}
+
+func collectUnknownTimezoneWarnings(stations []Station) []string {
+	var warnings []string
+	for _, st := range stations {
+		if st.Timezone != "" {
+			continue
+		}
+		id := st.EuropeanCode
+		if id == "" {
+			id = st.NationalCode
+		}
+		warnings = append(warnings, fmt.Sprintf("station %s has missing or unrecognized INE province prefix in cod_nacional (%q); timezone omitted", id, st.NationalCode))
+	}
+	return warnings
 }
 
 // scrubWFSString removes whitespace, literal "null" sentinels, and Java byte-array artifacts like "[B@5bd131cd".
@@ -620,18 +643,21 @@ type readingExpectation struct {
 }
 
 // normalizeReadingFeatures converts validated raw features into normalized Reading items,
-// validating pollutant parity, station identity consistency, filter membership, coordinates, and timestamps.
+// validating pollutant parity, station identity consistency, filter membership, coordinates,
+// timestamps (strict explicit RFC 3339 offset), freshness, and non-negative concentrations.
 func normalizeReadingFeatures(
 	expect readingExpectation,
 	features []rawFeature,
 	stationByEU map[string]Station,
 	stationByNat map[string]Station,
+	now time.Time,
 ) ([]Reading, []string, error) {
 	poll := expect.Pollutant
 	label := "readings_" + poll.Code
 	out := make([]Reading, 0, len(features))
 	warnedConflict := map[string]struct{}{}
 	var warnings []string
+	discardedNeg := 0
 
 	for _, feat := range features {
 		var props rawReadingProps
@@ -689,7 +715,7 @@ func normalizeReadingFeatures(
 			muni      string
 			prov      string
 			ccaa      string
-			tz        = tzMadrid
+			tz        string
 			catalogSt *Station
 		)
 		if eu != "" && hasEU {
@@ -714,12 +740,37 @@ func normalizeReadingFeatures(
 			_, provInfo, _ := lookupProvinceFromNationalCode(nat)
 			prov, ccaa, tz = provInfo.Province, provInfo.CCAA, provInfo.Timezone
 		}
+		if tz == "" {
+			key := eu + "|" + nat + "|tz"
+			if _, seen := warnedConflict[key]; !seen {
+				warnedConflict[key] = struct{}{}
+				idLabel := eu
+				if idLabel == "" {
+					idLabel = nat
+				}
+				warnings = append(warnings, fmt.Sprintf("station %s has missing or unrecognized INE province prefix in cod_nacional (%q); timezone and measured_at_local omitted", idLabel, nat))
+			}
+		}
 
-		// M08: Require a valid timestamp (strict RFC 3339 offset bounds + fractional preservation + UTC fecha fallback).
+		// Require explicit RFC 3339 timezone offset on fecha_date (never assume UTC on offset-less strings)
+		// and cross-check consistency with fecha when present.
 		loc := LocationForTimezone(tz)
-		utcStr, localStr, err := parseReadingTimestampStrict(props.FechaDate, props.Fecha, loc)
+		tUTC, utcStr, localStr, err := parseReadingTimestampStrict(props.FechaDate, props.Fecha, loc)
 		if err != nil {
 			return nil, nil, &UpstreamError{Message: fmt.Sprintf("MITECO %s reading has invalid or missing timestamp: %s", poll.Code, err.Error())}
+		}
+
+		var ageHours *float64
+		var stale bool
+		if !now.IsZero() {
+			age := now.Sub(tUTC)
+			if age >= 0 {
+				ah := math.Round(age.Hours()*100) / 100
+				ageHours = &ah
+				if age > StaleReadingThreshold {
+					stale = true
+				}
+			}
 		}
 
 		// H04 & M05: Strictly parse geometry and attribute coordinates; warn on divergence > 500m.
@@ -786,10 +837,39 @@ func normalizeReadingFeatures(
 		if err != nil {
 			return nil, nil, err
 		}
+		if valPtr != nil {
+			if *valPtr < 0 {
+				discardedNeg++
+				idLabel := eu
+				if idLabel == "" {
+					idLabel = nat
+				}
+				warnings = append(warnings, fmt.Sprintf("discarded MITECO %s reading for station %s at %s with invalid negative concentration (%g)", poll.Code, idLabel, utcStr, *valPtr))
+				continue
+			}
+			if *valPtr == 0 {
+				zero := 0.0
+				valPtr = &zero
+			}
+		}
+
+		rawLegend := scrubWFSString(props.Leyenda)
+		var wfsLegend string
 		var sitPtr *int
-		if props.Situacion != nil {
-			s := *props.Situacion
-			sitPtr = &s
+		if valPtr == nil {
+			if rawLegend != "" || props.Situacion != nil {
+				idLabel := eu
+				if idLabel == "" {
+					idLabel = nat
+				}
+				warnings = append(warnings, fmt.Sprintf("station %s reading at %s has null dato; omitted upstream wfs_legend/wfs_situation_code", idLabel, utcStr))
+			}
+		} else {
+			wfsLegend = rawLegend
+			if props.Situacion != nil {
+				s := *props.Situacion
+				sitPtr = &s
+			}
 		}
 
 		out = append(out, Reading{
@@ -807,14 +887,19 @@ func normalizeReadingFeatures(
 			MeasuredAtUTC:      utcStr,
 			MeasuredAtLocal:    localStr,
 			Timezone:           tz,
+			AgeHours:           ageHours,
+			Stale:              stale,
 			RawFecha:           scrubWFSString(props.Fecha),
-			WFSLegend:          scrubWFSString(props.Leyenda),
+			WFSLegend:          wfsLegend,
 			WFSSituationCode:   sitPtr,
 			Latitude:           outLat,
 			Longitude:          outLon,
 			AttributeLatitude:  outAttrLat,
 			AttributeLongitude: outAttrLon,
 		})
+	}
+	if len(features) > 0 && len(out) == 0 && discardedNeg > 0 {
+		return nil, nil, &UpstreamError{Message: fmt.Sprintf("MITECO %s readings contained only invalid negative concentration values (%d rejected)", poll.Code, discardedNeg)}
 	}
 	return out, warnings, nil
 }
@@ -880,33 +965,77 @@ func validateRFC3339Offset(s string) bool {
 	return hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59
 }
 
-// parseReadingTimestampStrict parses MITECO WFS fecha_date (strict RFC 3339 with offset validation
-// and fractional second preservation) with fallback to verified UTC fecha ("YYYY/MM/DD HH:MM:SS").
-func parseReadingTimestampStrict(fechaDate, fecha string, loc *time.Location) (string, string, error) {
-	if loc == nil {
-		loc = locMadrid
-	}
+// parseReadingTimestampStrict requires fecha_date to be present with an explicit RFC 3339
+// timezone offset (Z or ±HH:MM within valid RFC 3339 section 5.6 bounds) and never assumes UTC
+// for offset-less fecha_date or falls back to offset-less fecha. When fecha is also present, it
+// is cross-checked for consistency against fecha_date. When loc is nil, localStr is omitted ("").
+func parseReadingTimestampStrict(fechaDate, fecha string, loc *time.Location) (time.Time, string, string, error) {
 	fd := scrubWFSString(fechaDate)
-	if fd != "" {
-		if validateRFC3339Offset(fd) {
-			if t, err := time.Parse(time.RFC3339Nano, fd); err == nil {
-				tUTC := t.UTC()
-				return tUTC.Format(time.RFC3339Nano), tUTC.In(loc).Format(time.RFC3339Nano), nil
-			}
-		} else if t, err := time.Parse("2006-01-02T15:04:05", fd); err == nil {
-			tUTC := t.UTC()
-			return tUTC.Format(time.RFC3339Nano), tUTC.In(loc).Format(time.RFC3339Nano), nil
+	if fd == "" {
+		return time.Time{}, "", "", errors.New("missing fecha_date with explicit RFC 3339 timezone offset")
+	}
+	if !validateRFC3339Offset(fd) {
+		return time.Time{}, "", "", fmt.Errorf("fecha_date %q must include an explicit RFC 3339 timezone offset (Z or ±HH:MM)", fd)
+	}
+	t, err := time.Parse(time.RFC3339Nano, fd)
+	if err != nil {
+		return time.Time{}, "", "", fmt.Errorf("invalid RFC 3339 fecha_date %q", fd)
+	}
+	tUTC := t.UTC()
+
+	if f := scrubWFSString(fecha); f != "" {
+		if err := crossCheckFechaConsistency(f, t, tUTC, fd); err != nil {
+			return time.Time{}, "", "", err
 		}
 	}
-	f := scrubWFSString(fecha)
-	if f != "" {
-		for _, layout := range []string{"2006/01/02 15:04:05", "2006-01-02 15:04:05"} {
-			if t, err := time.ParseInLocation(layout, f, time.UTC); err == nil {
-				return t.Format(time.RFC3339Nano), t.In(loc).Format(time.RFC3339Nano), nil
-			}
+
+	utcStr := tUTC.Format(time.RFC3339Nano)
+	var localStr string
+	if loc != nil {
+		localStr = tUTC.In(loc).Format(time.RFC3339Nano)
+	}
+	return tUTC, utcStr, localStr, nil
+}
+
+func crossCheckFechaConsistency(f string, t, tUTC time.Time, rawFechaDate string) error {
+	if validateRFC3339Offset(f) {
+		ft, err := time.Parse(time.RFC3339Nano, f)
+		if err != nil {
+			return fmt.Errorf("invalid RFC 3339 fecha %q alongside fecha_date %q", f, rawFechaDate)
+		}
+		if !ft.Equal(tUTC) {
+			return fmt.Errorf("fecha %q does not match fecha_date %q", f, rawFechaDate)
+		}
+		return nil
+	}
+	var parsed time.Time
+	var parsedOK bool
+	for _, layout := range []string{"2006/01/02 15:04:05.999999999", "2006-01-02 15:04:05.999999999"} {
+		if pt, err := time.ParseInLocation(layout, f, time.UTC); err == nil {
+			parsed = pt
+			parsedOK = true
+			break
 		}
 	}
-	return "", "", errors.New("unparseable fecha_date and fecha")
+	if !parsedOK {
+		return fmt.Errorf("unparseable fecha %q alongside fecha_date %q", f, rawFechaDate)
+	}
+	checkNsec := strings.Contains(f, ".")
+	if !sameWallClock(parsed, tUTC, checkNsec) && !sameWallClock(parsed, t, checkNsec) {
+		return fmt.Errorf("fecha %q does not match fecha_date %q", f, rawFechaDate)
+	}
+	return nil
+}
+
+func sameWallClock(a, b time.Time, checkNsec bool) bool {
+	if a.Year() != b.Year() || a.Month() != b.Month() || a.Day() != b.Day() ||
+		a.Hour() != b.Hour() || a.Minute() != b.Minute() || a.Second() != b.Second() {
+		return false
+	}
+	if checkNsec && a.Nanosecond() != b.Nanosecond() {
+		return false
+	}
+	return true
 }
 
 // foldText normalizes strings for accent-insensitive Spanish matching (NFC/NFD safe).

@@ -137,6 +137,13 @@ func formatCoordsDetail(lat, lon *float64) string {
 	return fmt.Sprintf("%.6f, %.6f (WGS84 / EPSG:4326)", *lat, *lon)
 }
 
+func formatMeasuredTimestamp(local, utc string) string {
+	if s := sanitizeText(strings.TrimSpace(local)); s != "" {
+		return s
+	}
+	return fallbackDash(utc)
+}
+
 func formatTotalAvailable(v *int) string {
 	if v == nil {
 		return "unknown"
@@ -164,6 +171,9 @@ func renderPollutantsHuman(w io.Writer, res *aire.PollutantsResult) error {
 func renderStationsHuman(w io.Writer, res *aire.StationListResult) error {
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "MITECO Air Quality Stations — showing %d of %d matched\n", res.Count, res.TotalMatched)
+	for _, warn := range res.Warnings {
+		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
+	}
 	if len(res.Stations) == 0 {
 		fmt.Fprintln(&buf, "No stations match the current filters.")
 		_, err := w.Write(buf.Bytes())
@@ -178,7 +188,7 @@ func renderStationsHuman(w io.Writer, res *aire.StationListResult) error {
 			truncate(fallbackDash(st.Name), 26),
 			truncate(fallbackDash(st.Municipality), 20),
 			truncate(fallbackDash(st.CCAA), 22),
-			sanitizeText(st.Timezone),
+			fallbackDash(st.Timezone),
 			formatCoordsShort(st.Latitude, st.Longitude),
 		)
 	}
@@ -191,7 +201,7 @@ func renderStationDetailHuman(w io.Writer, res *aire.StationDetailResult) error 
 	st := res.Station
 	fmt.Fprintf(&buf, "Station:      %s (%s / %s)\n", sanitizeText(st.Name), fallbackDash(st.EuropeanCode), fallbackDash(st.NationalCode))
 	fmt.Fprintf(&buf, "Location:     %s | Province: %s | CCAA: %s\n", fallbackDash(st.Municipality), fallbackDash(st.Province), fallbackDash(st.CCAA))
-	fmt.Fprintf(&buf, "Coordinates:  %s | Timezone: %s\n", formatCoordsDetail(st.Latitude, st.Longitude), sanitizeText(st.Timezone))
+	fmt.Fprintf(&buf, "Coordinates:  %s | Timezone: %s\n", formatCoordsDetail(st.Latitude, st.Longitude), fallbackDash(st.Timezone))
 	fmt.Fprintf(&buf, "Retrieved:    %s\n", sanitizeText(res.RetrievedAt))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning:      %s\n", sanitizeText(warn))
@@ -201,14 +211,14 @@ func renderStationDetailHuman(w io.Writer, res *aire.StationDetailResult) error 
 		_, err := w.Write(buf.Bytes())
 		return err
 	}
-	fmt.Fprintf(&buf, "\nLatest Hourly Readings (%d pollutants):\n", len(res.LatestReadings))
-	fmt.Fprintf(&buf, "%-6s  %8s  %-6s  %-25s  %-15s  %s\n", "POLL", "VALUE", "UNIT", "MEASURED (LOCAL)", "WFS LEGEND", "WFS SIT.")
+	fmt.Fprintf(&buf, "\nLatest Published Hourly Readings (%d pollutants):\n", len(res.LatestReadings))
+	fmt.Fprintf(&buf, "%-6s  %8s  %-6s  %-25s  %-15s  %s\n", "POLL", "VALUE", "UNIT", "MEASURED (LOCAL/UTC)", "WFS LEGEND", "WFS SIT.")
 	for _, r := range res.LatestReadings {
 		fmt.Fprintf(&buf, "%-6s  %8s  %-6s  %-25s  %-15s  %s\n",
 			sanitizeText(r.PollutantLabel),
 			formatReadingValue(r.Value),
 			sanitizeText(r.Unit),
-			fallbackDash(r.MeasuredAtLocal),
+			formatMeasuredTimestamp(r.MeasuredAtLocal, r.MeasuredAtUTC),
 			truncate(fallbackDash(r.WFSLegend), 15),
 			formatSituationCode(r.WFSSituationCode),
 		)
@@ -235,10 +245,10 @@ func renderReadingsHuman(w io.Writer, res *aire.ReadingsResult) error {
 		return err
 	}
 	fmt.Fprintf(&buf, "%-25s  %-8s  %-22s  %-16s  %8s  %-6s  %s\n",
-		"MEASURED (LOCAL)", "CODE", "STATION", "MUNICIPALITY", "VALUE", "UNIT", "WFS LEGEND")
+		"MEASURED (LOCAL/UTC)", "CODE", "STATION", "MUNICIPALITY", "VALUE", "UNIT", "WFS LEGEND")
 	for _, r := range res.Readings {
 		fmt.Fprintf(&buf, "%-25s  %-8s  %-22s  %-16s  %8s  %-6s  %s\n",
-			fallbackDash(r.MeasuredAtLocal),
+			formatMeasuredTimestamp(r.MeasuredAtLocal, r.MeasuredAtUTC),
 			fallbackDash(r.EuropeanCode),
 			truncate(fallbackDash(r.StationName), 22),
 			truncate(fallbackDash(r.Municipality), 16),
@@ -258,6 +268,9 @@ func renderNearestHuman(w io.Writer, res *aire.NearestStationsResult) error {
 		fmt.Fprintf(&buf, " within %.2f km", *res.RadiusKM)
 	}
 	fmt.Fprintf(&buf, " — showing %d of %d\n", res.Count, res.TotalWithinRadius)
+	for _, warn := range res.Warnings {
+		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
+	}
 	if len(res.Stations) == 0 {
 		fmt.Fprintln(&buf, "No stations found within the requested radius.")
 		_, err := w.Write(buf.Bytes())
@@ -272,7 +285,7 @@ func renderNearestHuman(w io.Writer, res *aire.NearestStationsResult) error {
 			truncate(fallbackDash(st.Name), 26),
 			truncate(fallbackDash(st.Municipality), 18),
 			truncate(fallbackDash(st.Province), 20),
-			sanitizeText(st.Timezone),
+			fallbackDash(st.Timezone),
 		)
 	}
 	_, err := w.Write(buf.Bytes())

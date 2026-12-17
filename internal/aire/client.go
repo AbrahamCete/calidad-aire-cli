@@ -387,6 +387,7 @@ func (c *Client) Stations(ctx context.Context, opts StationFilterOptions) (*Stat
 		TotalMatched: totalMatched,
 		Count:        len(filtered),
 		Stations:     filtered,
+		Warnings:     collectUnknownTimezoneWarnings(filtered),
 		MetadataNote: stationsMetadata,
 		Source:       sourceMITECO,
 	}, nil
@@ -446,6 +447,8 @@ func (c *Client) StationDetail(ctx context.Context, query string) (*StationDetai
 	fanCtx, cancelFan := context.WithCancelCause(ctx)
 	defer cancelFan(nil)
 
+	now := c.nowFunc().UTC()
+
 	var wg sync.WaitGroup
 	wg.Add(len(pollutants))
 	for i, poll := range pollutants {
@@ -457,7 +460,7 @@ func (c *Client) StationDetail(ctx context.Context, query string) (*StationDetai
 				FilterActive:  true,
 				SingleStation: &stCopy,
 			}
-			rs, _, warns, fetchErr := c.fetchReadingsLayer(fanCtx, expect, cql, 1, stationByEU, stationByNat)
+			rs, _, warns, fetchErr := c.fetchReadingsLayer(fanCtx, expect, cql, 1, stationByEU, stationByNat, now)
 			if fetchErr != nil {
 				var upErr *UpstreamError
 				if errors.As(fetchErr, &upErr) && upErr.Blocked {
@@ -494,6 +497,13 @@ func (c *Client) StationDetail(ctx context.Context, query string) (*StationDetai
 	available := make([]string, 0, len(pollutants))
 	var warnings []string
 	seenWarn := map[string]struct{}{}
+	addWarn := func(w string) {
+		if _, ok := seenWarn[w]; !ok {
+			seenWarn[w] = struct{}{}
+			warnings = append(warnings, w)
+		}
+	}
+	var staleItems []string
 	for _, res := range results {
 		if res.err != nil {
 			return nil, res.err
@@ -501,18 +511,30 @@ func (c *Client) StationDetail(ctx context.Context, query string) (*StationDetai
 		if res.reading != nil {
 			latest = append(latest, *res.reading)
 			available = append(available, res.reading.Pollutant)
-		}
-		for _, w := range res.warnings {
-			if _, ok := seenWarn[w]; !ok {
-				seenWarn[w] = struct{}{}
-				warnings = append(warnings, w)
+			if res.reading.Stale {
+				if res.reading.AgeHours != nil {
+					staleItems = append(staleItems, fmt.Sprintf("%s (%.1fh old)", res.reading.PollutantLabel, *res.reading.AgeHours))
+				} else {
+					staleItems = append(staleItems, res.reading.PollutantLabel)
+				}
 			}
 		}
+		for _, w := range res.warnings {
+			addWarn(w)
+		}
+	}
+	if len(latest) == 0 && st.Timezone == "" {
+		for _, w := range collectUnknownTimezoneWarnings([]Station{st}) {
+			addWarn(w)
+		}
+	}
+	if len(staleItems) > 0 {
+		addWarn(fmt.Sprintf("latest published reading(s) are stale (>%.0fh old): %s", StaleReadingThreshold.Hours(), strings.Join(staleItems, ", ")))
 	}
 
 	return &StationDetailResult{
 		Station:             st,
-		RetrievedAt:         c.nowFunc().UTC().Format(time.RFC3339),
+		RetrievedAt:         now.Format(time.RFC3339),
 		CatalogRetrievedAt:  catalogFetchedAt.UTC().Format(time.RFC3339),
 		PollutantsAvailable: available,
 		LatestReadings:      latest,
@@ -552,6 +574,7 @@ func (c *Client) Readings(ctx context.Context, opts ReadingsOptions) (*ReadingsR
 		resolvedSt   *Station
 		resolvedMuni string
 		warnings     []string
+		now          = c.nowFunc().UTC()
 	)
 
 	// Case 1: Filtered by --station
@@ -568,15 +591,19 @@ func (c *Client) Readings(ctx context.Context, opts ReadingsOptions) (*ReadingsR
 				FilterActive:  true,
 				SingleStation: resolvedSt,
 			}
-			readings, totalAvail, layerWarns, err := c.fetchReadingsLayer(ctx, expect, cqlFilter, limit, stationByEU, stationByNat)
+			readings, totalAvail, layerWarns, err := c.fetchReadingsLayer(ctx, expect, cqlFilter, limit, stationByEU, stationByNat, now)
 			if err != nil {
 				return nil, err
 			}
 			warnings = append(warnings, layerWarns...)
+			if len(readings) == 0 && st.Timezone == "" {
+				warnings = append(warnings, collectUnknownTimezoneWarnings([]Station{st})...)
+			}
+			warnings = appendStaleLatestReadingWarning(warnings, poll, readings)
 			return &ReadingsResult{
 				Pollutant:          poll,
 				Station:            resolvedSt,
-				RetrievedAt:        c.nowFunc().UTC().Format(time.RFC3339),
+				RetrievedAt:        now.Format(time.RFC3339),
 				CatalogRetrievedAt: catalogFetchedAt.UTC().Format(time.RFC3339),
 				TotalAvailable:     totalAvail,
 				Count:              len(readings),
@@ -610,7 +637,7 @@ func (c *Client) Readings(ctx context.Context, opts ReadingsOptions) (*ReadingsR
 				if cqlErr != nil {
 					return nil, cqlErr
 				}
-				readings, totalAvail, layerWarns, err := c.fetchReadingsLayer(ctx, expect, cqlFilter, limit, stationByEU, stationByNat)
+				readings, totalAvail, layerWarns, err := c.fetchReadingsLayer(ctx, expect, cqlFilter, limit, stationByEU, stationByNat, now)
 				if err != nil {
 					return nil, err
 				}
@@ -619,9 +646,10 @@ func (c *Client) Readings(ctx context.Context, opts ReadingsOptions) (*ReadingsR
 				}
 				warnings = append(warnings, fmt.Sprintf("station code %s is absent from ca_red_estaciones catalog; returned direct %s hourly WFS readings without catalog metadata", codeLabel, poll.Code))
 				warnings = append(warnings, layerWarns...)
+				warnings = appendStaleLatestReadingWarning(warnings, poll, readings)
 				return &ReadingsResult{
 					Pollutant:          poll,
-					RetrievedAt:        c.nowFunc().UTC().Format(time.RFC3339),
+					RetrievedAt:        now.Format(time.RFC3339),
 					CatalogRetrievedAt: catalogFetchedAt.UTC().Format(time.RFC3339),
 					TotalAvailable:     totalAvail,
 					Count:              len(readings),
@@ -645,15 +673,16 @@ func (c *Client) Readings(ctx context.Context, opts ReadingsOptions) (*ReadingsR
 			return nil, &ValidationError{Message: fmt.Sprintf("municipality filter %q matched %d stations (maximum %d for readings); refine --municipio to a more specific municipality name", strings.TrimSpace(opts.Municipality), len(matched), maxMunicipalityBatchStations)}
 		}
 		resolvedMuni = strings.TrimSpace(opts.Municipality)
-		readings, totalAvail, batchWarns, err := c.fetchBatchedMunicipalityReadings(ctx, poll, matched, limit, stationByEU, stationByNat)
+		readings, totalAvail, batchWarns, err := c.fetchBatchedMunicipalityReadings(ctx, poll, matched, limit, stationByEU, stationByNat, now)
 		if err != nil {
 			return nil, err
 		}
 		warnings = append(warnings, batchWarns...)
+		warnings = appendStaleLatestReadingWarning(warnings, poll, readings)
 		return &ReadingsResult{
 			Pollutant:          poll,
 			Municipality:       resolvedMuni,
-			RetrievedAt:        c.nowFunc().UTC().Format(time.RFC3339),
+			RetrievedAt:        now.Format(time.RFC3339),
 			CatalogRetrievedAt: catalogFetchedAt.UTC().Format(time.RFC3339),
 			TotalAvailable:     totalAvail,
 			Count:              len(readings),
@@ -666,14 +695,15 @@ func (c *Client) Readings(ctx context.Context, opts ReadingsOptions) (*ReadingsR
 
 	// Case 3: Unfiltered network-wide latest readings
 	expect := readingExpectation{Pollutant: poll, FilterActive: false}
-	readings, totalAvail, layerWarns, err := c.fetchReadingsLayer(ctx, expect, "", limit, stationByEU, stationByNat)
+	readings, totalAvail, layerWarns, err := c.fetchReadingsLayer(ctx, expect, "", limit, stationByEU, stationByNat, now)
 	if err != nil {
 		return nil, err
 	}
 	warnings = append(warnings, layerWarns...)
+	warnings = appendStaleLatestReadingWarning(warnings, poll, readings)
 	return &ReadingsResult{
 		Pollutant:          poll,
-		RetrievedAt:        c.nowFunc().UTC().Format(time.RFC3339),
+		RetrievedAt:        now.Format(time.RFC3339),
 		CatalogRetrievedAt: catalogFetchedAt.UTC().Format(time.RFC3339),
 		TotalAvailable:     totalAvail,
 		Count:              len(readings),
@@ -684,6 +714,17 @@ func (c *Client) Readings(ctx context.Context, opts ReadingsOptions) (*ReadingsR
 	}, nil
 }
 
+func appendStaleLatestReadingWarning(warnings []string, poll PollutantInfo, readings []Reading) []string {
+	if len(readings) == 0 || !readings[0].Stale {
+		return warnings
+	}
+	latest := readings[0]
+	if latest.AgeHours != nil {
+		return append(warnings, fmt.Sprintf("latest returned %s reading (%s) is stale (%.1fh old; freshness threshold %.0fh)", poll.DisplayName, latest.MeasuredAtUTC, *latest.AgeHours, StaleReadingThreshold.Hours()))
+	}
+	return append(warnings, fmt.Sprintf("latest returned %s reading (%s) is stale (>%.0fh old)", poll.DisplayName, latest.MeasuredAtUTC, StaleReadingThreshold.Hours()))
+}
+
 func (c *Client) fetchBatchedMunicipalityReadings(
 	ctx context.Context,
 	poll PollutantInfo,
@@ -691,6 +732,7 @@ func (c *Client) fetchBatchedMunicipalityReadings(
 	limit int,
 	stationByEU map[string]Station,
 	stationByNat map[string]Station,
+	now time.Time,
 ) ([]Reading, *int, []string, error) {
 	var euCodes []string
 	var natOnlyCodes []string
@@ -766,7 +808,7 @@ func (c *Client) fetchBatchedMunicipalityReadings(
 		totalKnown  = true
 	)
 	for _, b := range batches {
-		rs, tot, warns, err := c.fetchReadingsLayer(ctx, b.expect, b.cql, limit, stationByEU, stationByNat)
+		rs, tot, warns, err := c.fetchReadingsLayer(ctx, b.expect, b.cql, limit, stationByEU, stationByNat, now)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -830,6 +872,10 @@ func (c *Client) NearestStations(ctx context.Context, opts NearestOptions) (*Nea
 		return nil, err
 	}
 	totalWithin, nearest := FindNearestStations(all, opts)
+	nearestStations := make([]Station, 0, len(nearest))
+	for _, ns := range nearest {
+		nearestStations = append(nearestStations, ns.Station)
+	}
 	return &NearestStationsResult{
 		QueryLat:          opts.Lat,
 		QueryLon:          opts.Lon,
@@ -838,6 +884,7 @@ func (c *Client) NearestStations(ctx context.Context, opts NearestOptions) (*Nea
 		TotalWithinRadius: totalWithin,
 		Count:             len(nearest),
 		Stations:          nearest,
+		Warnings:          collectUnknownTimezoneWarnings(nearestStations),
 		MetadataNote:      nearestMetadata,
 		Source:            sourceMITECO,
 	}, nil
@@ -952,6 +999,7 @@ func (c *Client) fetchReadingsLayer(
 	limit int,
 	stationByEU map[string]Station,
 	stationByNat map[string]Station,
+	now time.Time,
 ) ([]Reading, *int, []string, error) {
 	poll := expect.Pollutant
 	q := url.Values{}
@@ -976,7 +1024,7 @@ func (c *Client) fetchReadingsLayer(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	readings, warns, err := normalizeReadingFeatures(expect, features, stationByEU, stationByNat)
+	readings, warns, err := normalizeReadingFeatures(expect, features, stationByEU, stationByNat, now)
 	if err != nil {
 		return nil, nil, nil, err
 	}

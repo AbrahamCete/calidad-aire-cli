@@ -584,8 +584,8 @@ Usage:
 
 Commands:
   stations                        List and filter Spain's MITECO air quality stations
-  station <code_or_name>          Show station details and latest available hourly readings
-  readings --pollutant <code...>  Fetch latest hourly readings (NO2, O3, PM10, PM25, SO2)
+  station <code_or_name>          Show station details and latest published hourly readings
+  readings --pollutant <code...>  Fetch latest published hourly readings (NO2, O3, PM10, PM25, SO2)
   nearest --lat <y> --lon <x>     Find closest monitoring stations by WGS84 coordinates
   pollutants                      List supported MITECO WFS hourly pollutant layers
   mcp                             Run read-only JSON-RPC 2.0 MCP server over stdio
@@ -615,10 +615,10 @@ func commandHelpText(cmd string) (string, bool) {
 	case "station":
 		return "Usage: calidad-aire station <code_or_name> [--human] [--timeout 25s]\n" +
 			"Resolve one station by European code (e.g. ES2100A), 8-digit national code, name, or unique municipality, and fetch\n" +
-			"its latest hourly readings across NO2, O3, PM10, PM2.5, and SO2.\n", true
+			"its latest published hourly readings across NO2, O3, PM10, PM2.5, and SO2.\n", true
 	case "readings":
 		return "Usage: calidad-aire readings --pollutant <NO2|O3|PM10|PM25|SO2> [--station <code_or_name> | --municipio <name>] [--limit 20] [--human] [--timeout 25s]\n" +
-			"Fetch latest hourly readings from MITECO GeoServer WFS sorted newest first. PM2.5 is accepted as an alias for PM25.\n" +
+			"Fetch latest published hourly readings from MITECO GeoServer WFS sorted newest first. PM2.5 is accepted as an alias for PM25.\n" +
 			"Exact European or 8-digit national station codes absent from ca_red_estaciones fall back to a bounded direct WFS lookup.\n", true
 	case "nearest":
 		return "Usage: calidad-aire nearest --lat <lat> --lon <lon> [--radius-km <km>] [--limit 5] [--human] [--timeout 25s]\n" +

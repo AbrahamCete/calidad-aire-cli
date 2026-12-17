@@ -1077,7 +1077,7 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "aire_list_stations",
-			Description: "List and filter Spain's MITECO national air quality monitoring stations (WGS84 EPSG:4326, INE-derived province/CCAA/timezone).",
+			Description: "List and filter Spain's MITECO national air quality monitoring stations (WGS84 EPSG:4326, INE-derived province/CCAA/timezone; timezone omitted when cod_nacional lacks a valid INE 01..52 prefix).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1092,7 +1092,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "aire_station_detail",
-			Description: "Resolve one MITECO air quality station by European code (e.g. ES2100A), 8-digit national code, station name, or unique municipality, and return its metadata plus latest available hourly readings ordered by pollutant (NO2, O3, PM10, PM2.5, SO2).",
+			Description: "Resolve one MITECO air quality station by European code (e.g. ES2100A), 8-digit national code, station name, or unique municipality, and return its metadata plus latest published hourly readings ordered by pollutant (NO2, O3, PM10, PM2.5, SO2) with freshness (age_hours/stale) indicators.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1105,7 +1105,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "aire_latest_readings",
-			Description: "Fetch latest hourly air quality readings from MITECO GeoServer WFS 2.0.0 sorted newest first, optionally filtered by one station or municipality (mutually exclusive). Exact station codes absent from ca_red_estaciones fall back to a bounded direct WFS lookup.",
+			Description: "Fetch latest published hourly air quality readings from MITECO GeoServer WFS 2.0.0 sorted newest first (with age_hours/stale indicators), optionally filtered by one station or municipality (mutually exclusive). Exact station codes absent from ca_red_estaciones fall back to a bounded direct WFS lookup.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,

@@ -1,6 +1,6 @@
 # calidad-aire-cli
 
-Zero-dependency Go CLI and strictly read-only stdio MCP server for Spain's official **MITECO National Air Quality Network** (monitoring stations and live hourly `NO2`, `O3`, `PM10`, `PM2.5`, and `SO2` measurements via OGC GeoServer WFS 2.0.0 GeoJSON).
+Zero-dependency Go CLI and strictly read-only stdio MCP server for Spain's official **MITECO National Air Quality Network** (monitoring stations and latest published hourly `NO2`, `O3`, `PM10`, `PM2.5`, and `SO2` measurements via OGC GeoServer WFS 2.0.0 GeoJSON).
 
 - **Keyless & read-only**: No API keys, accounts, cookies, local state, or background services. Uses only HTTP `GET` requests to `https://gis.miteco.gob.es/geoserver/evaluacionambiental/ows` with standard TLS verification.
 - **Standalone Go binary**: `go.mod` has zero external Go dependencies (`CGO_ENABLED=0`), with embedded IANA timezone data (`time/tzdata`) for `Europe/Madrid` and `Atlantic/Canary`.
@@ -39,11 +39,11 @@ calidad-aire stations --ccaa Madrid --limit 20 --human
 calidad-aire stations --municipio Madrid --limit 10
 calidad-aire stations --search "Agüimes" --human
 
-# Station details + latest available hourly readings across NO2, O3, PM10, PM2.5, SO2
+# Station details + latest published hourly readings across NO2, O3, PM10, PM2.5, SO2
 calidad-aire station ES2100A
 calidad-aire station Neda --human
 
-# Latest hourly readings for one pollutant (NO2, O3, PM10, PM25/PM2.5, SO2)
+# Latest published hourly readings for one pollutant (NO2, O3, PM10, PM25/PM2.5, SO2)
 calidad-aire readings --pollutant NO2 --limit 5
 calidad-aire readings --pollutant PM25 --municipio Madrid --limit 10 --human
 calidad-aire readings --pollutant O3 --station ES2100A --limit 5
@@ -85,8 +85,8 @@ Closing stdin initiates a bounded shutdown drain (5 s total across in-flight wor
 | Tool | Required arguments | Optional arguments | Description |
 |---|---|---|---|
 | `aire_list_stations` | — | `search`, `municipio`, `ccaa`, `limit` (`0` = all) | List/filter Spain's MITECO air quality stations (WGS84 / EPSG:4326) |
-| `aire_station_detail` | `station` | — | Station metadata plus latest available hourly readings ordered by pollutant (NO2/O3/PM10/PM2.5/SO2) |
-| `aire_latest_readings` | `pollutant` (`NO2`, `O3`, `PM10`, `PM25`, `SO2`) | `station`, `municipio`, `limit` (`1..500`) | Latest hourly readings sorted newest first (`station` and `municipio` are mutually exclusive; exact uncatalogued station codes fall back directly) |
+| `aire_station_detail` | `station` | — | Station metadata plus latest published hourly readings ordered by pollutant (NO2/O3/PM10/PM2.5/SO2) with `age_hours`/`stale` freshness indicators |
+| `aire_latest_readings` | `pollutant` (`NO2`, `O3`, `PM10`, `PM25`, `SO2`) | `station`, `municipio`, `limit` (`1..500`) | Latest published hourly readings sorted newest first with `age_hours`/`stale` indicators (`station` and `municipio` are mutually exclusive; exact uncatalogued station codes fall back directly) |
 | `aire_nearest_stations` | `lat`, `lon` | `radius_km`, `limit` (`1..100`) | Nearest stations by full-precision WGS84 Haversine distance |
 | `aire_list_pollutants` | — | — | List the 5 supported MITECO WFS hourly pollutant layers |
 
@@ -107,8 +107,9 @@ Closing stdin initiates a bounded shutdown drain (5 s total across in-flight wor
 ## Data Source, Normalization & Honest Scope
 
 - **Official source**: MITECO GeoServer WFS 2.0.0 (`https://gis.miteco.gob.es/geoserver/evaluacionambiental/ows`), querying `evaluacionambiental:ca_red_estaciones` and `evaluacionambiental:ca_vestacion_lecturas_horarias_{NO2,O3,PM10,PM25,SO2}` with `outputFormat=application/json`, `srsName=EPSG:4326`, and `sortBy=fecha D`.
-- **Standard TLS & documented WFS**: This CLI uses only the documented OGC WFS service over standard Go TLS verification (never `InsecureSkipVerify`). It does not call the separate undocumented `backend.ica.miteco.es` web endpoint (which failed certificate chain verification in local testing on 2026-12-17) and never fabricates official ICA index bands; it exposes raw upstream `wfs_legend` and `wfs_situation_code` fields honestly.
-- **Data hygiene & coordinate provenance**: Binary Java byte-array artifacts from GeoServer (`gdb_geomattr_data: "[B@..."`) are scrubbed. Numeric `cod_nacional` values in reading layers are zero-padded to 8 digits (`01022001`). Province, CCAA, and IANA timezone (`Atlantic/Canary` for INE provinces `35` and `38`; `Europe/Madrid` elsewhere) are derived from the official 2-digit INE province prefix of `cod_nacional`. Station coordinates come from `ca_red_estaciones` `shape` geometry; reading coordinates come from each reading's `shape` geometry (or `latitud_g`/`longitud_g` fallback) with explicit warnings emitted when geometry, attributes, or catalog coordinates diverge by more than 500 m.
+- **Standard TLS & documented WFS**: This CLI uses only the documented OGC WFS service over standard Go TLS verification (never `InsecureSkipVerify`). It does not call the separate undocumented `backend.ica.miteco.es` web endpoint (which failed certificate chain verification in local testing on 2026-12-17) and never fabricates official ICA index bands; it exposes raw upstream `wfs_legend` and `wfs_situation_code` fields honestly (and omits both with an explicit warning whenever `dato` is `null` so a missing reading is never paired with a positive legend).
+- **Strict timestamp validation & reading freshness**: Every reading requires `fecha_date` with an explicit RFC 3339 timezone offset (`Z` or valid `±HH:MM` per RFC 3339 §5.6). Offset-less `fecha_date` values and missing/empty `fecha_date` rows are rejected as upstream errors instead of assuming UTC or falling back to offset-less `fecha`; when `fecha` is also present, it is cross-checked for consistency against `fecha_date`. Each reading includes `age_hours` and `stale` (`true` when older than 6 hours), and `station` / `readings` emit an explicit warning when returned latest readings are stale.
+- **Data hygiene, INE timezone & coordinate provenance**: Binary Java byte-array artifacts from GeoServer (`gdb_geomattr_data: "[B@..."`) are scrubbed, numeric `cod_nacional` values in reading layers are zero-padded to 8 digits (`01022001`), and negative concentrations (`dato < 0`) are rejected as invalid upstream data (discarded with an explicit warning, or returning an upstream error if all rows are invalid). Province, CCAA, and IANA timezone (`Atlantic/Canary` for INE provinces `35` and `38`; `Europe/Madrid` for remaining valid INE provinces `01`–`52`) are derived strictly from the 2-digit INE province prefix of `cod_nacional`; if `cod_nacional` is missing or its prefix is unrecognized, `timezone` and `measured_at_local` are omitted with an explicit warning rather than defaulting to `Europe/Madrid`. Station coordinates come from `ca_red_estaciones` `shape` geometry; reading coordinates come from each reading's `shape` geometry (or `latitud_g`/`longitud_g` fallback) with explicit warnings emitted when geometry, attributes, or catalog coordinates diverge by more than 500 m.
 - **Security**: Loopback override proxy isolation, strict 3-tuple same-origin redirect guard (without leaking redirect URLs), 16 MiB decompressed response cap, header-level 403/429 rejection with zero retries and sibling fan-out cancellation, bounded `Retry-After` sanitization, capped GeoServer XML `ExceptionReport` parsing, duplicate-key & schema validation on GeoJSON responses, and strict allowlist-validated `CQL_FILTER` generation.
 
 ## License

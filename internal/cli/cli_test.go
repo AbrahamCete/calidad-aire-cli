@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AbrahamCete/calidad-aire-cli/internal/aire"
 )
@@ -263,6 +264,61 @@ func TestCLICommands(t *testing.T) {
 		}
 		if code := app2.Run(context.Background(), []string{"mcp"}); code != ExitOK || !called {
 			t.Fatalf("expected ExitOK and handler called, got code=%d called=%v", code, called)
+		}
+	})
+
+	t.Run("human output renders stale warnings, null dato dashes, and unknown timezone dash/warning", func(t *testing.T) {
+		customSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Query().Get("typeNames") {
+			case aire.LayerStations:
+				_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":"99001001","cod_europeo":"ES9001A","nombre":"UNKNOWN TZ","municipio":"TEST"}}],"totalFeatures":1,"numberMatched":1,"numberReturned":1}`))
+			case "evaluacionambiental:ca_vestacion_lecturas_horarias_NO2":
+				_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.73,40.39]},"properties":{"cod_nacional":99001001,"cod_estacion_dem":"ES9001A","nombre":"UNKNOWN TZ","magnitud":"NO2","fecha":"2026/12/17 06:00:00","dato":null,"situacion":0,"leyenda":"bueno","fecha_date":"2026-12-17T06:00:00Z"}}],"totalFeatures":1,"numberMatched":1,"numberReturned":1}`))
+			default:
+				_, _ = w.Write([]byte(cliEmptyFixture))
+			}
+		}))
+		defer customSrv.Close()
+
+		fixedNow := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+		runCustom := func(args ...string) (int, string, string) {
+			var out, errBuf bytes.Buffer
+			app := &App{
+				Version: "v0.1.1-test",
+				Client: aire.NewClient(
+					aire.WithBaseURL(customSrv.URL),
+					aire.WithRetryDelay(0),
+					aire.WithNowFunc(func() time.Time { return fixedNow }),
+				),
+				Stdout: &out,
+				Stderr: &errBuf,
+			}
+			return app.Run(context.Background(), args), out.String(), errBuf.String()
+		}
+
+		code, stOut, _ := runCustom("stations", "--human")
+		if code != ExitOK || !strings.Contains(stOut, "Warning:") || !strings.Contains(stOut, "timezone omitted") {
+			t.Fatalf("expected stations --human timezone warning, got code=%d out=%q", code, stOut)
+		}
+
+		code, rdgOut, _ := runCustom("readings", "--pollutant", "NO2", "--station", "ES9001A", "--human")
+		if code != ExitOK {
+			t.Fatalf("readings --human failed: code=%d", code)
+		}
+		if strings.Contains(rdgOut, "bueno") {
+			t.Fatalf("null dato must not render upstream legend 'bueno': %q", rdgOut)
+		}
+		if !strings.Contains(rdgOut, "2026-12-17T06:00:00Z") || !strings.Contains(strings.ToLower(rdgOut), "stale") {
+			t.Fatalf("expected UTC fallback timestamp and stale warning in human readings output: %q", rdgOut)
+		}
+
+		code, detOut, _ := runCustom("station", "ES9001A", "--human")
+		if code != ExitOK {
+			t.Fatalf("station --human failed: code=%d", code)
+		}
+		if !strings.Contains(detOut, "Timezone: -") || !strings.Contains(detOut, "2026-12-17T06:00:00Z") {
+			t.Fatalf("expected dash timezone and UTC display in station --human: %q", detOut)
 		}
 	})
 }
